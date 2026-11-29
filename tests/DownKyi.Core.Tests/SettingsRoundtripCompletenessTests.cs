@@ -307,6 +307,14 @@ public sealed class SettingsRoundtripCompletenessTests
             return ImmutableArray.Create(FileNamePart.MainTitle, FileNamePart.Hyphen, FileNamePart.Bvid);
         }
 
+        if (valueType == typeof(ImmutableArray<WatchPlaylistDraftItem>))
+        {
+            return ImmutableArray.Create(
+                new WatchPlaylistDraftItem(42, 0, null, 0, "第一部", 600, null),
+                new WatchPlaylistDraftItem(0, 51, "BV1xx411c7mD", 305, "接下来", 125,
+                    "https://i0.hdslb.com/bfs/archive/cover.jpg"));
+        }
+
         throw UnsupportedLeaf(path, valueType);
     }
 
@@ -355,7 +363,8 @@ public sealed class SettingsRoundtripCompletenessTests
 
         return type == typeof(ImmutableArray<string>)
                || type == typeof(ImmutableArray<long>)
-               || type == typeof(ImmutableArray<FileNamePart>);
+               || type == typeof(ImmutableArray<FileNamePart>)
+               || type == typeof(ImmutableArray<WatchPlaylistDraftItem>);
     }
 
     private static void SetJsonValue(JsonNode root, string path, Type valueType, object value)
