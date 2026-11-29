@@ -1,4 +1,4 @@
-<Window xmlns="https://github.com/avaloniaui" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" xmlns:vm="clr-namespace:DownKyi.ViewModels" xmlns:watch="clr-namespace:DownKyi.Services.Watch" xmlns:images="clr-namespace:DownKyi.CustomControl.AsyncImageLoader" x:Class="DownKyi.Views.WatchWindow" x:DataType="vm:WatchWindowViewModel" Title="BiliCinema" Width="1180" Height="780" MinWidth="860" MinHeight="620" Background="{DynamicResource BrushSurfaceBase}" Icon="/Resources/favicon.ico" FontFamily="{StaticResource MicrosoftYaHeiFont}">
+<Window xmlns="https://github.com/avaloniaui" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" xmlns:vm="clr-namespace:DownKyi.ViewModels" xmlns:watch="clr-namespace:DownKyi.Services.Watch" xmlns:views="clr-namespace:DownKyi.Views" xmlns:images="clr-namespace:DownKyi.CustomControl.AsyncImageLoader" x:Class="DownKyi.Views.WatchWindow" x:DataType="vm:WatchWindowViewModel" Title="BiliCinema" Width="1180" Height="780" MinWidth="860" MinHeight="620" Background="{DynamicResource BrushSurfaceBase}" Icon="/Resources/favicon.ico" FontFamily="{StaticResource MicrosoftYaHeiFont}">
     <Window.Resources>
         <ResourceDictionary>
             <ResourceDictionary.MergedDictionaries>
@@ -169,7 +169,16 @@
             <ScrollViewer VerticalScrollBarVisibility="Auto">
                 <StackPanel MaxWidth="600" Margin="0,32,0,24" Spacing="16">
                     <StackPanel Spacing="8">
-                        <TextBlock Text="视频" FontSize="15" FontWeight="Medium" />
+                        <Grid ColumnDefinitions="*,Auto">
+                            <TextBlock Text="视频" FontSize="15" FontWeight="Medium" VerticalAlignment="Center" />
+                            <Button Grid.Column="1" Classes="cinema" Classes.selected="{Binding HomePlaylistOpen}"
+                                    MinHeight="36" Padding="10,5" Command="{Binding ToggleHomePlaylistCommand}" AutomationProperties.Name="打开本机片单">
+                                <StackPanel Orientation="Horizontal" Spacing="6">
+                                    <Path Classes="glyph" Data="{StaticResource CinemaPlaylist}" />
+                                    <TextBlock Text="{Binding HomePlaylistTitle}" />
+                                </StackPanel>
+                            </Button>
+                        </Grid>
                         <Grid ColumnDefinitions="*,48" ColumnSpacing="8">
                             <TextBox x:Name="HomeVideoInput" Classes="cinema" Padding="14,11,44,11" Text="{Binding RoomVideoInput, Mode=TwoWay}" PlaceholderText="视频链接、分享文字或 BV 号" AutomationProperties.Name="视频链接" LostFocus="OnVideoInputLostFocus">
                                 <TextBox.KeyBindings>
@@ -184,7 +193,7 @@
                             </Button>
                         </Grid>
                     </StackPanel>
-                    <Grid ColumnDefinitions="88,*" ColumnSpacing="16" IsVisible="{Binding HasPreviewFilm}">
+                    <Grid ColumnDefinitions="88,*,Auto" ColumnSpacing="16" IsVisible="{Binding HasPreviewFilm}">
                         <Border Height="88" CornerRadius="8" ClipToBounds="True" Background="{DynamicResource BrushSurfaceSunken}">
                             <Image images:ImageLoader.Source="{Binding PreviewFilmCover}" Stretch="Uniform" />
                         </Border>
@@ -192,6 +201,8 @@
                             <TextBlock Text="{Binding PreviewFilmTitle}" TextWrapping="Wrap" MaxLines="3" FontSize="17" FontWeight="SemiBold" />
                             <TextBlock Text="{Binding PreviewFilmDuration}" Foreground="{DynamicResource BrushTextSecondary}" />
                         </StackPanel>
+                        <Button Grid.Column="2" Classes="cinema outline" Content="加入片单" MinHeight="36" Padding="10,5"
+                                Command="{Binding AddHomePreviewToPlaylistCommand}" VerticalAlignment="Center" />
                     </Grid>
                     <TextBlock Text="{Binding PreviewStatus}" IsVisible="{Binding PreviewStatus.Length}" FontSize="13" Foreground="{DynamicResource BrushTextSecondary}" TextWrapping="Wrap" />
                     <Grid ColumnDefinitions="*,*" ColumnSpacing="12">
@@ -233,6 +244,8 @@
                     <Button Classes="cinema outline" Content="返回当前房间" Command="{Binding ShowRoomCommand}" IsVisible="{Binding IsInRoom}" />
                 </StackPanel>
             </ScrollViewer>
+            <views:WatchPlaylistPanel Width="306" HorizontalAlignment="Right"
+                                      IsVisible="{Binding HomePlaylistOpen}" />
         </Grid>
         <Grid x:Name="WatchLayout" Grid.Column="1" RowDefinitions="Auto,*,Auto" ColumnDefinitions="*,Auto" Background="{StaticResource CinemaCanvas}" IsVisible="{Binding ShowRoom}">
             <Grid x:Name="ViewerHeader" Grid.ColumnSpan="2" Margin="12,8" ColumnDefinitions="Auto,*,Auto">
@@ -262,6 +275,13 @@
                     <Button Classes="cinema icon viewer" ToolTip.Tip="打开或关闭聊天" AutomationProperties.Name="打开或关闭聊天" Command="{Binding ToggleDockedChatCommand}" IsVisible="{Binding IsInRoom}">
                         <Path Classes="glyph" Data="{StaticResource CinemaChat}" />
                     </Button>
+                    <Button Classes="cinema viewer" Classes.selected="{Binding DockedPlaylistOpen}" Padding="9,6"
+                            ToolTip.Tip="片单" AutomationProperties.Name="打开或关闭片单" Command="{Binding ToggleDockedPlaylistCommand}">
+                        <StackPanel Orientation="Horizontal" Spacing="6">
+                            <Path Classes="glyph" Data="{StaticResource CinemaPlaylist}" />
+                            <TextBlock Text="片单" />
+                        </StackPanel>
+                    </Button>
                     <Button Classes="cinema icon viewer" ToolTip.Tip="更多房间操作" AutomationProperties.Name="更多房间操作">
                         <Path Classes="glyph" Data="{StaticResource CinemaMore}" />
                         <Button.Flyout>
@@ -289,11 +309,30 @@
                     <StackPanel MaxWidth="440" Margin="32" VerticalAlignment="Center" HorizontalAlignment="Center" Spacing="16" IsVisible="{Binding !PlayerReady}">
                         <TextBlock Text="{Binding Status}" FontSize="16" TextWrapping="Wrap" TextAlignment="Center" Foreground="{StaticResource CinemaInk}" />
                         <ProgressBar IsIndeterminate="True" Height="3" IsVisible="{Binding ParseCommand.IsRunning}" />
-                        <Button Classes="cinema viewer outline" Content="重新同步" Command="{Binding SyncPlaybackCommand}" HorizontalAlignment="Center" />
+                        <Button Classes="cinema viewer outline" Content="重新同步" Command="{Binding SyncPlaybackCommand}"
+                                HorizontalAlignment="Center" IsVisible="{Binding !CanRecoverPlaylist}" />
+                        <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Spacing="8"
+                                    IsVisible="{Binding CanRecoverPlaylist}">
+                            <Button Classes="cinema viewer outline" Content="重试当前视频" Command="{Binding RetryPlaylistItemCommand}" />
+                            <Button Classes="cinema viewer outline" Content="跳过" Command="{Binding SkipPlaylistItemCommand}"
+                                    IsVisible="{Binding CanSkipPlaylistItem}" />
+                        </StackPanel>
                     </StackPanel>
                     <NativeWebView x:Name="RoomMovieWebView" Opacity="{Binding PlayerOpacity}" IsHitTestVisible="{Binding PlayerReady}" />
                 </Grid>
             </Border>
+            <ThemeVariantScope x:Name="DockedPlaylist" Grid.Row="1" Grid.Column="1" Grid.RowSpan="2"
+                               Width="292" Margin="0,0,12,12" RequestedThemeVariant="Dark" IsVisible="False">
+                <ThemeVariantScope.Resources>
+                    <ResourceDictionary>
+                        <ResourceDictionary.MergedDictionaries>
+                            <ResourceInclude Source="/Themes/ColorBrush.axaml" />
+                            <ResourceInclude Source="/Themes/Colors/ColorDark.axaml" />
+                        </ResourceDictionary.MergedDictionaries>
+                    </ResourceDictionary>
+                </ThemeVariantScope.Resources>
+                <views:WatchPlaylistPanel />
+            </ThemeVariantScope>
             <Border x:Name="DockedChat" Grid.Row="1" Grid.Column="1" Grid.RowSpan="2" Width="292" Margin="0,0,12,12" BorderBrush="{StaticResource CinemaLine}" BorderThickness="1" CornerRadius="8" Background="{StaticResource CinemaCanvas}">
                 <Grid RowDefinitions="Auto,*,Auto">
                     <Grid ColumnDefinitions="*,Auto" Margin="16,8">

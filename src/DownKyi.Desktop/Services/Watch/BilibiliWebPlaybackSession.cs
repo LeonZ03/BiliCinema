@@ -144,6 +144,7 @@ internal sealed class BilibiliWebPlaybackSession : IDisposable
                 video.__biliCinemaBound = true;
                 for (const type of ['play', 'pause', 'seeked', 'ratechange']) {
                     video.addEventListener(type, () => {
+                        if (type === 'pause' && video.ended && window.__biliCinemaPlaylistAutoplay) return;
                         const ignored = video.__biliCinemaRemoteEvents?.[type];
                         if (ignored && (ignored.until == null || performance.now() < ignored.until)
                             && (type !== 'seeked' || Math.abs(video.currentTime - ignored.position) < 0.4)) {
@@ -156,6 +157,13 @@ internal sealed class BilibiliWebPlaybackSession : IDisposable
                         }
                     });
                 }
+            }
+            if (!window.__biliCinemaPlaylistEndBound) {
+                window.__biliCinemaPlaylistEndBound = true;
+                window.addEventListener('ended', event => {
+                    if (window.__biliCinemaPlaylistAutoplay && event.target === {{Video}})
+                        event.stopImmediatePropagation();
+                }, true);
             }
             if (!window.__biliCinemaPageActionGuard) {
                 window.__biliCinemaPageActionGuard = true;
@@ -329,7 +337,8 @@ internal sealed class BilibiliWebPlaybackSession : IDisposable
                 });
                 window.__biliCinemaResizeObserver.observe(player);
             }
-            const chatIsOpen = () => window.__biliCinemaChatUi?.host.isConnected
+            const chatIsOpen = () => window.__biliCinemaPlaylistUi?.isOpen()
+                || window.__biliCinemaChatUi?.host.isConnected
                 && window.__biliCinemaChatUi.host.classList.contains('bc-open');
             window.__biliCinemaCheckPlayerLayout = (force = false) => {
                 if (!player.isConnected || !video.isConnected) return false;
@@ -668,6 +677,22 @@ internal sealed class BilibiliWebPlaybackSession : IDisposable
         var result = await InvokeAsync($"(() => {{ const v = {Video}; return !!v && (v.seeking || v.readyState < 3); }})()",
             cancellationToken).ConfigureAwait(true);
         return string.Equals(result.Trim('"'), "true", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private bool _playlistOwnsAutoplay;
+
+    public async Task SetPlaylistAutoplayOwnerAsync(bool owns, CancellationToken cancellationToken)
+    {
+        if (_playlistOwnsAutoplay == owns) return;
+        await InvokeAsync(owns ? "window.__biliCinemaPlaylistAutoplay = true"
+            : "window.__biliCinemaPlaylistAutoplay = false", cancellationToken).ConfigureAwait(true);
+        _playlistOwnsAutoplay = owns;
+    }
+
+    public async Task<bool> GetEndedAsync(CancellationToken cancellationToken)
+    {
+        var value = await InvokeAsync($"!!{Video}?.ended", cancellationToken).ConfigureAwait(true);
+        return string.Equals(value.Trim('"'), "true", StringComparison.OrdinalIgnoreCase);
     }
 
     public async Task<(int Width, int Height)?> GetDecodedDimensionsAsync(CancellationToken cancellationToken)

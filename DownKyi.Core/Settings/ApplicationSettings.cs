@@ -39,7 +39,11 @@ public sealed record ApplicationSettings(
     WindowApplicationSettings Window)
 {
     public string RoomNickname { get; init; } = string.Empty;
+    public ImmutableArray<WatchPlaylistDraftItem> WatchPlaylistDraft { get; init; } = [];
 }
+
+public sealed record WatchPlaylistDraftItem(long EpisodeId, long Aid, string? Bvid, long Cid,
+    string Title, double? DurationSeconds, string? Cover);
 
 public sealed record BasicApplicationSettings(
     ThemeMode ThemeMode,

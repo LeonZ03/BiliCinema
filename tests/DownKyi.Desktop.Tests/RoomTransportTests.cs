@@ -10,6 +10,40 @@ public sealed class RoomTransportTests
 {
     public static bool LiveTunnelEnabled => Environment.GetEnvironmentVariable("BILICINEMA_LIVE_TUNNEL_TEST") == "1";
 
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    public async Task NewlyHostedPlaybackKeepsTheExactPartAndPosition(bool playing, bool buffering)
+    {
+        var token = TestContext.Current.CancellationToken;
+        var app = CreateServer();
+        await using var serverLifetime = app.ConfigureAwait(true);
+        await app.StartAsync(token).ConfigureAwait(true);
+        var address = WebSocketAddress(app);
+        var host = new WatchRoomClient();
+        await using var hostLifetime = host.ConfigureAwait(true);
+        var welcome = await host.ConnectAsync(address, true, null, token).ConfigureAwait(true);
+        var current = new WatchRoomMedia { Bvid = "BV1xx411c7mD", Cid = 302 };
+        var playback = new BilibiliPlaybackState(PositionSeconds: 75, Rate: 1.5, Playing: playing);
+
+        var confirmed = await host.PublishExistingPlaybackAsync(current, playback, buffering,
+            welcome.SyncRevision, token).ConfigureAwait(true);
+
+        Assert.Equal(current, confirmed.Media);
+        Assert.True(confirmed.SyncRevision > welcome.SyncRevision);
+        Assert.True(confirmed.Host?.Ready);
+        Assert.Equal(buffering, confirmed.Host?.Buffering);
+        var guest = new WatchRoomClient();
+        await using var guestLifetime = guest.ConfigureAwait(true);
+        var joined = await guest.ConnectAsync(address, false, host.RoomCode, token).ConfigureAwait(true);
+        Assert.Equal(current, joined.Media);
+        Assert.Equal(playback.Rate, joined.Rate);
+        if (playing && !buffering) Assert.True(joined.PositionSeconds >= playback.PositionSeconds);
+        else Assert.Equal(playback.PositionSeconds, joined.PositionSeconds);
+        Assert.Equal(playing && !buffering, joined.Playing);
+    }
+
     [Fact]
     public async Task GuestsCanJoinAgainAfterHostClosesAndImmediatelyCreatesAnotherRoom()
     {

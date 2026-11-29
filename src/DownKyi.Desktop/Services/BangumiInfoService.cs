@@ -140,6 +140,7 @@ internal class BangumiInfoService : IInfoService
                 Order = order,
                 Name = name,
                 Duration = "N/A",
+                MetadataDurationSeconds = episode.Duration / 1000.0,
                 LoadTagsAsync = CreateLocalTagLoader(_bangumiSeason.Styles)
             };
 
@@ -236,6 +237,7 @@ internal class BangumiInfoService : IInfoService
                     Order = order,
                     Name = name,
                     Duration = "N/A",
+                    MetadataDurationSeconds = episode.Duration / 1000.0,
                     LoadTagsAsync = CreateLocalTagLoader(_bangumiSeason.Styles)
                 };
 

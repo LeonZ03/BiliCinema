@@ -52,6 +52,14 @@ public final class CinemaUi {
         void cancelRoomConnection();
         void selectMedia(String media);
         void previewMedia(String media);
+        void addPreviewToPlaylist();
+        void addDraftVideo(String media);
+        void previewPlaylistVideo(String media);
+        void addStagedPlaylistPreview();
+        void togglePlaylist();
+        void closePlaylist();
+        void roomPlaylistAction(String action, int index);
+        void homePlaylistAction(String action, int index);
         void togglePlayback();
         void seek(double seconds);
         void rate(double value);
@@ -87,6 +95,9 @@ public final class CinemaUi {
 
     public static final class Model {
         public boolean inRoom, isHost, playing, busy, canRestore, loggedIn, canControl;
+        public boolean playlistSupported = true, playlistEditable, previewReady, canHostParkedPlaylist;
+        public RoomPlaylist playlist = RoomPlaylist.empty();
+        public List<RoomPlaylist.Item> draftPlaylist = new ArrayList<>();
         public boolean connected = true;
         public String roomTitle = "一起看", mediaTitle = "尚未选择影片", status = "", detail = "";
         public String accountLabel = "B站登录", nickname = "影友", notice = "";
@@ -110,6 +121,7 @@ public final class CinemaUi {
     private final Context context;
     private final Actions actions;
     private final Handler main = new Handler(Looper.getMainLooper());
+    private final PlaylistCoverLoader playlistCovers = new PlaylistCoverLoader(main);
     private final FrameLayout root;
     private final List<ChatLine> history = new ArrayList<>();
     private List<MediaOverlayTracks.Danmaku> currentDanmaku = java.util.Collections.emptyList();
@@ -118,6 +130,9 @@ public final class CinemaUi {
     private View playerView;
     private LinearLayout screen, roomHeader, chatPanel, chatLines, chatTabs, memberRows, mediaDetails, restoreSection;
     private FrameLayout video, playerHost, videoChrome, drawerLayer;
+    private FrameLayout playlistLayer;
+    private LinearLayout playlistPanel, playlistRows;
+    private String playlistSignature="";
     private View playerTap, drawerScrim, topControls, bottomControls, playbackOverlay;
     private MediaOverlayView mediaOverlay;
     private TextView danmakuButton, subtitleButton, catalogButton;
@@ -145,6 +160,10 @@ public final class CinemaUi {
         setConnectionVisible(false);
     };
     private Button create, open, restore, overlayAction;
+    private Button previewAdd;
+    private Button playlistAddButton;
+    private LinearLayout stagedPreview;
+    private EditText playlistInput;
     private ImageButton play, fullscreenButton, change, send, chatButton;
     private TextView memberCount, unreadBadge;
     private Dialog activeSheet;
@@ -159,6 +178,7 @@ public final class CinemaUi {
     private GestureDetector gestures;
     private SeekBar progress;
     private boolean fullscreen, drawerOpen, keyboardVisible, dragging, disposed;
+    private boolean playlistOpen;
     private String displayedNotice = "";
     private long noticeDeadline;
     private final Runnable hideNotice = () -> { if (notice != null) notice.setVisibility(View.GONE); };
@@ -323,12 +343,14 @@ public final class CinemaUi {
     public boolean isFullscreen() { return fullscreen; }
 
     public void dispose() {
+        playlistCovers.close();
         if (activeSheet != null) activeSheet.dismiss();
         disposed = true; main.removeCallbacksAndMessages(null); clearPreviews();
         detach(playerView); playerView = null;
     }
 
     private void rebuild() {
+        boolean restorePlaylist = playlistOpen;
         layoutConfiguration = new Configuration(context.getResources().getConfiguration());
         if (activeSheet != null) activeSheet.dismiss();
         main.removeCallbacks(resolvePreview);
@@ -348,11 +370,13 @@ public final class CinemaUi {
         screen = column(); screen.setFocusableInTouchMode(true);
         root.addView(screen, new FrameLayout.LayoutParams(-1, -1));
         mediaInput = null; composer = null; chatLines = null; memberRows = null; homeStatus = null;
-        video = null; playerHost = null; drawerLayer = null; preview = null; mediaDetails = null; mediaOverlay = null;
+        video = null; playerHost = null; drawerLayer = null; playlistLayer = null; playlistPanel = null; playlistRows = null; preview = null; mediaDetails = null; mediaOverlay = null;
         metadataScroll = null; chatTabs = null;
         create = null; open = null; restore = null; memberCount = null; unreadBadge = null; chatButton = null;
         if (!fullscreen) unread = false;
         if (!builtWatching) buildHome(); else buildRoom();
+        buildPlaylistLayer();
+        if (restorePlaylist) playlistOpen = true;
         buildConnectionProgress();
         applyInsets(); root.requestApplyInsets();
         attachPlayer();
@@ -362,6 +386,7 @@ public final class CinemaUi {
     private void buildHome() {
         LinearLayout bar = row(); bar.setPadding(dp(20), dp(8), dp(12), dp(8));
         TextView brand = label("BiliCinema", 20, TEXT, true); bar.addView(brand, weight());
+        bar.addView(icon(R.drawable.ic_playlist, "打开片单", actions::togglePlaylist));
         bar.addView(icon(R.drawable.ic_account, "账号与设置", actions::login)); screen.addView(bar);
         ScrollView scroll = new ScrollView(context); scroll.setFillViewport(true);
         screen.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
@@ -377,7 +402,8 @@ public final class CinemaUi {
         previewCover = new android.widget.ImageView(context); previewCover.setScaleType(android.widget.ImageView.ScaleType.CENTER_CROP);
         previewCover.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO); mediaPreview.addView(previewCover, new LinearLayout.LayoutParams(dp(88), dp(56)));
         LinearLayout info = column(); info.setPadding(dp(12), 0, 0, 0); previewTitle = label("", 14, TEXT, true); previewTitle.setMaxLines(2); previewTitle.setEllipsize(TextUtils.TruncateAt.END);
-        previewDuration = label("", 13, MUTED, false); info.addView(previewTitle); info.addView(previewDuration); mediaPreview.addView(info, weight()); page.addView(mediaPreview);
+        previewDuration = label("", 13, MUTED, false); info.addView(previewTitle); info.addView(previewDuration); mediaPreview.addView(info, weight());
+        previewAdd = button("加入", true, actions::addPreviewToPlaylist); previewAdd.setMinWidth(dp(56)); mediaPreview.addView(previewAdd); page.addView(mediaPreview);
         mediaPreview.setVisibility(View.GONE);
         if (mediaDraft.equals(previewInput)) showMediaPreview(previewInput, previewName, previewLength, coverBitmap);
         mediaInput.addTextChangedListener(new android.text.TextWatcher() {
@@ -491,6 +517,7 @@ public final class CinemaUi {
                 FrameLayout.LayoutParams dot = new FrameLayout.LayoutParams(dp(7), dp(7), Gravity.END | Gravity.TOP); dot.topMargin = dp(9); dot.setMarginEnd(dp(9));
                 entry.addView(unreadBadge, dot); top.addView(entry); updateUnread();
             }
+            top.addView(icon(R.drawable.ic_playlist, "打开片单", actions::togglePlaylist));
             ImageButton more = icon(R.drawable.ic_more, "更多", () -> { }); more.setOnClickListener(this::roomMenu); top.addView(more);
             videoChrome.addView(top, new FrameLayout.LayoutParams(-1, -2, Gravity.TOP)); topControls = top;
         } else topControls = null;
@@ -557,7 +584,8 @@ public final class CinemaUi {
         LinearLayout titleRow = row(); mediaTitle = label("", 16, TEXT, true); mediaTitle.setMaxLines(2); mediaTitle.setEllipsize(TextUtils.TruncateAt.END);
         mediaTitle.setMinHeight(dp(48)); mediaTitle.setGravity(Gravity.CENTER_VERTICAL);
         mediaTitle.setOnClickListener(view -> new AlertDialog.Builder(dialogContext()).setMessage(model.mediaTitle).setPositiveButton("关闭", null).show()); titleRow.addView(mediaTitle, weight());
-        change = icon(R.drawable.ic_film, "选择影片", this::mediaDialog); titleRow.addView(change); mediaDetails.addView(titleRow);
+        change = icon(R.drawable.ic_film, "选择影片", this::mediaDialog); titleRow.addView(change);
+        titleRow.addView(icon(R.drawable.ic_playlist, "打开片单", actions::togglePlaylist)); mediaDetails.addView(titleRow);
         syncStatus = label("", 13, MUTED, false); syncStatus.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE); mediaDetails.addView(syncStatus);
         detail = label("", 14, MUTED, false); spacing(detail, 4, 0); mediaDetails.addView(detail);
         notice = label("", 14, AMBER, false); spacing(notice, 4, 0); mediaDetails.addView(notice);
@@ -596,6 +624,161 @@ public final class CinemaUi {
         chatPanel.addView(compose); composer.setEnabled(model.inRoom); send.setEnabled(model.inRoom && model.connected);
     }
 
+    private void buildPlaylistLayer() {
+        playlistLayer = new FrameLayout(context); playlistLayer.setVisibility(View.GONE);
+        playlistSignature="";
+        View scrim = new View(context); scrim.setBackgroundColor(0x99000000); scrim.setClickable(true);
+        scrim.setOnClickListener(view -> actions.closePlaylist());
+        scrim.setContentDescription("关闭片单"); playlistLayer.addView(scrim, new FrameLayout.LayoutParams(-1,-1));
+        playlistPanel = column(); playlistPanel.setBackground(shape(BG, 16));
+        playlistPanel.setPadding(dp(16),dp(12),dp(16),dp(12)); playlistPanel.setElevation(dp(12)); playlistPanel.setClickable(true);
+        LinearLayout header = row(); header.addView(label("片单",19,TEXT,true),weight());
+        header.addView(icon(R.drawable.ic_close,"关闭片单",actions::closePlaylist)); playlistPanel.addView(header);
+        playlistRows = column(); ScrollView scroll = new ScrollView(context); scroll.setFillViewport(false);
+        scroll.addView(playlistRows,new ScrollView.LayoutParams(-1,-2));
+        playlistPanel.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));
+        LinearLayout footer = column();
+        stagedPreview=column(); stagedPreview.setVisibility(View.GONE); footer.addView(stagedPreview);
+        playlistAddButton = button("添加视频",false,() -> playlistInputDialog()); spacing(playlistAddButton,8,4); footer.addView(playlistAddButton);
+        if (!builtWatching) {
+            LinearLayout starts = row();
+            Button playQueue = button("播放片单",true,() -> actions.homePlaylistAction("play",0)); starts.addView(playQueue,weight());
+            Button createQueue = button(model.canHostParkedPlaylist ? "用当前片单建房" : "用片单建房",
+                    false, () -> actions.homePlaylistAction("create", 0));
+            LinearLayout.LayoutParams cp=weight(); cp.setMarginStart(dp(8)); starts.addView(createQueue,cp); footer.addView(starts);
+        }
+        playlistPanel.addView(footer);
+        int width=context.getResources().getConfiguration().screenWidthDp, height=context.getResources().getConfiguration().screenHeightDp;
+        boolean side=width>=600 || (width>height && width>=480);
+        FrameLayout.LayoutParams params=side
+            ? new FrameLayout.LayoutParams(dp(Math.min(440,Math.max(300,width/2))),-1,Gravity.END)
+            : new FrameLayout.LayoutParams(-1,dp(Math.min(520,Math.max(300,height*3/5))),Gravity.BOTTOM);
+        playlistLayer.addView(playlistPanel,params);
+        root.addView(playlistLayer,new FrameLayout.LayoutParams(-1,-1));
+        playlistOpen=false;
+    }
+
+    private void playlistInputDialog() {
+        playlistInput=input("链接、分享文字或 BV 号","要加入片单的影片");
+        AlertDialog dialog=new AlertDialog.Builder(dialogContext()).setTitle("添加视频").setView(playlistInput)
+                .setNegativeButton("取消",null).setPositiveButton("预览影片",null).create();
+        dialog.setOnDismissListener(ignored->{ if(activeSheet==dialog) activeSheet=null; playlistInput=null; });
+        dialog.show(); activeSheet=dialog;
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view->actions.previewPlaylistVideo(playlistInput.getText().toString()));
+    }
+
+    public void showPreviewCatalog(List<BilibiliMediaResolver.Resolved.CatalogItem> catalog) {
+        String[] labels=new String[catalog.size()]; for(int i=0;i<labels.length;i++) labels[i]=catalog.get(i).title;
+        new AlertDialog.Builder(dialogContext()).setTitle("选择剧集或分 P").setItems(labels,(dialog,index)->{
+            if(mediaInput!=null) mediaInput.setText(catalog.get(index).url);
+        }).setNegativeButton("取消",null).show();
+    }
+    public void showQueueCatalog(List<BilibiliMediaResolver.Resolved.CatalogItem> catalog) {
+        if(playlistInput==null) return;
+        String[] labels=new String[catalog.size()]; for(int i=0;i<labels.length;i++) labels[i]=catalog.get(i).title;
+        new AlertDialog.Builder(dialogContext()).setTitle("选择剧集或分 P").setItems(labels,(dialog,index)->{
+            if(playlistInput!=null) { playlistInput.setText(catalog.get(index).url); actions.previewPlaylistVideo(playlistInput.getText().toString()); }
+        }).setNegativeButton("取消",null).show();
+    }
+    public void showQueuePreview(RoomPlaylist.Item item) {
+        if(stagedPreview==null) return;
+        stagedPreview.removeAllViews(); LinearLayout row=row(); row.setGravity(Gravity.CENTER_VERTICAL);
+        android.widget.ImageView cover=new android.widget.ImageView(context); cover.setBackgroundColor(0xFF28313A);
+        cover.setScaleType(android.widget.ImageView.ScaleType.CENTER_CROP);
+        playlistCovers.bind(cover,item);
+        row.addView(cover,new LinearLayout.LayoutParams(dp(48),dp(40)));
+        TextView title=label(item.title,14,TEXT,true); title.setMaxLines(2); LinearLayout.LayoutParams tp=weight();tp.setMarginStart(dp(8));
+        String duration=item.durationSeconds>0 ? clock(item.durationSeconds) : "时长未知";
+        LinearLayout previewInfo=column(); previewInfo.addView(title); previewInfo.addView(label(duration,12,MUTED,false));
+        row.addView(previewInfo,tp);
+        Button add=button("加入片单",true,actions::addStagedPlaylistPreview); row.addView(add);
+        stagedPreview.addView(row); stagedPreview.setVisibility(View.VISIBLE);
+    }
+    public void clearQueuePreview() { if(stagedPreview!=null){stagedPreview.removeAllViews();stagedPreview.setVisibility(View.GONE);} }
+    public void closePlaylistInput() { if(activeSheet!=null) activeSheet.dismiss(); }
+    public void playlistPreviewFailed(String message) { if(playlistInput!=null) playlistInput.setError(message); }
+
+    private void bindPlaylist() {
+        if (playlistLayer == null) return;
+        playlistLayer.setVisibility(playlistOpen ? View.VISIBLE : View.GONE);
+        if (playlistRows == null || !playlistOpen) return;
+        if(playlistAddButton!=null) playlistAddButton.setEnabled(!model.busy && (!model.inRoom || model.playlistEditable));
+        boolean home=!builtWatching;
+        List<RoomPlaylist.Item> rows=home ? model.draftPlaylist : model.playlist.items;
+        StringBuilder state=new StringBuilder().append(home).append('|').append(model.playlist.revision).append('|')
+                .append(model.playlist.autoplay).append('|').append(model.playlist.finished).append('|').append(model.playlistEditable)
+                .append('|').append(model.playlistSupported).append('|').append(model.playbackState);
+        if(model.playlist.current!=null) state.append('|').append(RoomPlaylist.key(model.playlist.current.media)).append(':').append(model.playlist.current.title);
+        for(RoomPlaylist.Item item:rows) state.append('|').append(RoomPlaylist.key(item.media)).append(':').append(item.title).append(':').append(item.durationSeconds);
+        String signature=state.toString(); if(signature.equals(playlistSignature)) return; playlistSignature=signature;
+        playlistRows.removeAllViews();
+        if (!home && model.playlist.current != null) {
+            playlistRows.addView(label("当前播放",14,CYAN,true));
+            playlistRows.addView(playlistRow(model.playlist.current,-1,false));
+        }
+        playlistRows.addView(label("接下来",14,CYAN,true));
+        if (rows.isEmpty()) playlistRows.addView(label(home ? "还没有待播视频" : "还没有待播视频",14,MUTED,false));
+        for (int i=0;i<rows.size();i++) playlistRows.addView(playlistRow(rows.get(i),i,home));
+        if (!home && model.playlist.finished) playlistRows.addView(label("片单已播完",14,MUTED,false));
+        if (!home && model.playlistSupported) {
+            Button autoplay=button(model.playlist.autoplay ? "自动连播：开" : "自动连播：关",false,()->actions.roomPlaylistAction("autoplay",0));
+            autoplay.setEnabled(model.playlistEditable); spacing(autoplay,8,4); playlistRows.addView(autoplay);
+        } else if (!home && !model.playlistSupported) playlistRows.addView(label("当前云端房间暂不支持同步片单",14,AMBER,false));
+        boolean failed = model.playbackState == PlaybackState.RETRYABLE_ERROR || model.playbackState == PlaybackState.UNSUPPORTED;
+        if (!home && failed && model.playlist.current != null && model.playlistEditable) {
+            LinearLayout recovery=row(); Button retry=button("重试当前影片",false,()->actions.roomPlaylistAction("retry",0)); recovery.addView(retry,weight());
+            if (!rows.isEmpty()) {
+                Button skip=button("跳过",true,()->actions.roomPlaylistAction("skip",0));
+                LinearLayout.LayoutParams sp=weight();sp.setMarginStart(dp(8));recovery.addView(skip,sp);
+            }
+            playlistRows.addView(recovery);
+        }
+        playlistRows.addView(label(home ? "播放片单从第一条开始；建房会把片单同步到房间" : model.isHost ? "房主可编辑，访客可查看" : "访客只可查看片单",12,MUTED,false));
+    }
+
+    private View playlistRow(RoomPlaylist.Item item,int index,boolean home) {
+        LinearLayout row=row(); row.setGravity(Gravity.CENTER_VERTICAL); row.setPadding(dp(8),dp(4),dp(4),dp(4)); row.setBackground(touchBackground(SURFACE,10));
+        android.widget.ImageView cover=new android.widget.ImageView(context); cover.setScaleType(android.widget.ImageView.ScaleType.CENTER_CROP);
+        playlistCovers.bind(cover,item); cover.setBackgroundColor(0xFF28313A);
+        cover.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        row.addView(cover,new LinearLayout.LayoutParams(dp(64),dp(48)));
+        LinearLayout info=column(); info.setPadding(dp(10),0,dp(4),0);
+        TextView name=label((!home && index==0 ? "下一条 · " : "")+item.title,15,TEXT,true); name.setMaxLines(2); name.setEllipsize(TextUtils.TruncateAt.END); info.addView(name);
+        String duration=item.durationSeconds>0 ? clock(item.durationSeconds) : "时长未知"; info.addView(label(duration,12,MUTED,false));
+        row.addView(info,weight());
+        if (index >= 0 && (home || model.playlistEditable && model.playlistSupported)) {
+            ImageButton more=icon(R.drawable.ic_more,"更多片单操作："+item.title,()->{});
+            more.setOnClickListener(view -> playlistItemMenu(view,index,home)); row.addView(more);
+        }
+        LinearLayout.LayoutParams p=new LinearLayout.LayoutParams(-1,-2); p.topMargin=dp(8); row.setLayoutParams(p); return row;
+    }
+    private void playlistItemMenu(View anchor,int index,boolean home) {
+        PopupMenu menu=new PopupMenu(dialogContext(),anchor);
+        long openedRevision=model.playlist.revision;
+        if(home) {
+            menu.getMenu().add("立即播放").setOnMenuItemClickListener(item->{actions.homePlaylistAction("play",index);return true;});
+            menu.getMenu().add("上移").setOnMenuItemClickListener(item->{actions.homePlaylistAction("moveUp",index);return true;});
+            menu.getMenu().add("下移").setOnMenuItemClickListener(item->{actions.homePlaylistAction("moveDown",index);return true;});
+            menu.getMenu().add("移出片单").setOnMenuItemClickListener(item->{actions.homePlaylistAction("remove",index);return true;});
+        } else {
+            menu.getMenu().add("立即播放").setOnMenuItemClickListener(item->{if(model.playlist.revision==openedRevision)actions.roomPlaylistAction("play",index);return true;});
+            menu.getMenu().add("上移").setOnMenuItemClickListener(item->{if(model.playlist.revision==openedRevision)actions.roomPlaylistAction("moveUp",index);return true;});
+            menu.getMenu().add("下移").setOnMenuItemClickListener(item->{if(model.playlist.revision==openedRevision)actions.roomPlaylistAction("moveDown",index);return true;});
+            menu.getMenu().add("移出片单").setOnMenuItemClickListener(item->{if(model.playlist.revision==openedRevision)actions.roomPlaylistAction("remove",index);return true;});
+        }
+        menu.show();
+    }
+
+    public void togglePlaylist() {
+        playlistOpen = !playlistOpen;
+        if (playlistOpen) {
+            playlistSignature = "";
+            if (fullscreen) hideKeyboard();
+        }
+        bindPlaylist();
+    }
+    public void closePlaylist() { playlistOpen=false; bindPlaylist(); }
+
     private void bind() {
         bindConnectionProgress();
         if (!builtWatching) {
@@ -603,6 +786,8 @@ public final class CinemaUi {
             create.setEnabled(available); open.setEnabled(available);
             restoreSection.setVisibility(model.canRestore ? View.VISIBLE : View.GONE); restore.setEnabled(!model.busy);
             homeStatus.setText(model.notice); homeStatus.setVisibility(TextUtils.isEmpty(model.notice) ? View.GONE : View.VISIBLE);
+            if (previewAdd != null) { previewAdd.setEnabled(model.previewReady); previewAdd.setAlpha(model.previewReady ? 1f : .45f); }
+            bindPlaylist();
             return;
         }
         if (!fullscreen) {
@@ -659,6 +844,7 @@ public final class CinemaUi {
         overlayAction.setEnabled(!model.busy && (model.playbackState != PlaybackState.UNSUPPORTED || controlsAllowed()));
         composer.setEnabled(model.inRoom); send.setEnabled(model.inRoom && model.connected);
         updateMembers(); updatePosition(position, duration);
+        bindPlaylist();
         if (model.playing != lastRenderedPlaying) showControls(true);
         lastRenderedPlaying = model.playing;
     }
@@ -909,6 +1095,7 @@ public final class CinemaUi {
         if (disposed || builtWatching || mediaInput == null || !mediaInput.getText().toString().equals(input) || title.isEmpty()) return;
         if (!input.equals(previewInput)) coverBitmap = null;
         previewInput = input; previewName = title; previewLength = length;
+        if (previewAdd != null) { previewAdd.setEnabled(true); previewAdd.setAlpha(1f); }
         if (image != null) coverBitmap = image;
         previewTitle.setText(title); previewDuration.setText(length > 0 ? clock(length) : "");
         previewDuration.setVisibility(length > 0 ? View.VISIBLE : View.GONE);

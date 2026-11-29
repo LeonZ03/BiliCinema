@@ -27,7 +27,7 @@ using DownKyi.Services.Watch;
 
 namespace DownKyi.ViewModels;
 
-internal sealed class WatchWindowViewModel : ObservableObject, IAsyncDisposable
+internal sealed partial class WatchWindowViewModel : ObservableObject, IAsyncDisposable
 {
     private const string CloudRoomAddress = "wss://bilicinema.leonz03.dpdns.org/v2/ws";
     private readonly ILoginCoordinator _login;
@@ -82,6 +82,7 @@ internal sealed class WatchWindowViewModel : ObservableObject, IAsyncDisposable
     public bool ShowPreparationProgress => IsPreparing
         || ShowDownload && _downloadToolsPreparation is { IsCompleted: false };
     private readonly Stopwatch _roomCreationClock = new();
+    private IDisposable? _roomCreationProgressDismissal;
     private bool _isCreatingRoom;
     private bool _showRoomCreationProgress;
     private int _roomCreationPercentage;
@@ -237,6 +238,7 @@ internal sealed class WatchWindowViewModel : ObservableObject, IAsyncDisposable
             if (string.Equals(VideoInputResolver.Normalize(value), _previewResolvedInput,
                     StringComparison.Ordinal)) return;
             _previewResolvedInput = null;
+            _homePreviewChoices = [];
             PreviewFilmTitle = string.Empty;
             PreviewFilmCover = null;
             PreviewFilmDuration = string.Empty;
@@ -336,7 +338,7 @@ internal sealed class WatchWindowViewModel : ObservableObject, IAsyncDisposable
     private string _syncStatus = string.Empty;
     public string SyncStatus { get => _syncStatus; private set => SetProperty(ref _syncStatus, value); }
 
-    public bool CanControl => !_room.Connected || _room.IsHost;
+    public bool CanControl => !_promotingSoloPlaylist && (!_room.Connected || _room.IsHost);
 
     public IAsyncRelayCommand LoginCommand { get; }
     public IAsyncRelayCommand CopyLoginQrCommand { get; }
@@ -380,6 +382,7 @@ internal sealed class WatchWindowViewModel : ObservableObject, IAsyncDisposable
         _room.HostActionReceived += OnRoomHostActionReceived;
         _room.Disconnected += OnRoomDisconnected;
         _room.Closed += OnRoomClosed;
+        _room.PlaylistRejected += OnPlaylistRejected;
         ShowLoginCommand = new RelayCommand(() => SelectSection("Login"));
         ShowHomeCommand = new AsyncRelayCommand(() => RunControlSafelyAsync(() => SelectPlaybackSectionAsync("Home")),
             AsyncRelayCommandOptions.AllowConcurrentExecutions);
@@ -391,7 +394,7 @@ internal sealed class WatchWindowViewModel : ObservableObject, IAsyncDisposable
             AsyncRelayCommandOptions.AllowConcurrentExecutions);
         ClearVideoInputCommand = new RelayCommand(() => RoomVideoInput = string.Empty);
         ClearInviteCommand = new RelayCommand(() => InviteText = string.Empty);
-        ToggleDockedChatCommand = new RelayCommand(() => DockedChatOpen = !DockedChatOpen);
+        ToggleDockedChatCommand = new RelayCommand(ToggleDockedChat);
         SendChatCommand = new AsyncRelayCommand(async () =>
         {
             var draft = ChatDraft;
@@ -408,7 +411,7 @@ internal sealed class WatchWindowViewModel : ObservableObject, IAsyncDisposable
             AsyncRelayCommandOptions.AllowConcurrentExecutions);
         SeekCommand = new AsyncRelayCommand(() => RunControlSafelyAsync(SeekAsync));
         RateCommand = new AsyncRelayCommand(() => RunControlSafelyAsync(SetRateAsync));
-        CreateRoomCommand = new AsyncRelayCommand(() => RunRoomOperationAsync(CreateRoomAsync, creating: true));
+        CreateRoomCommand = new AsyncRelayCommand(() => RunRoomOperationAsync(() => CreateRoomAsync(), creating: true));
         JoinRoomCommand = new AsyncRelayCommand(() => RunRoomOperationAsync(JoinRoomAsync));
         CopyInviteCommand = new AsyncRelayCommand(CopyInviteAsync);
         LeaveRoomCommand = new AsyncRelayCommand(() => RunRoomOperationAsync(LeaveRoomAsync));
@@ -416,6 +419,7 @@ internal sealed class WatchWindowViewModel : ObservableObject, IAsyncDisposable
             ? RunRoomOperationAsync(EndRoomAsync) : Task.CompletedTask);
         SyncPlaybackCommand = new AsyncRelayCommand(() => RunControlSafelyAsync(SynchronizePlaybackAsync));
         SaveRoomNicknameCommand = new RelayCommand(SaveRoomNickname);
+        RestorePlaylistDraft();
         _monitorTask = MonitorPlaybackAsync(_lifetime.Token);
     }
 
@@ -472,6 +476,13 @@ internal sealed class WatchWindowViewModel : ObservableObject, IAsyncDisposable
 
     private void SelectSection(string section)
     {
+        if (_selectedSection != section)
+        {
+            if (ShowRoom) _inputOnLeavingPlayer = VideoInputResolver.Normalize(RoomVideoInput);
+            HomePlaylistOpen = false;
+            DockedPlaylistOpen = false;
+            ClosePlaylistForm();
+        }
         _sectionRevision++;
         _selectedSection = section;
         OnPropertyChanged(nameof(ShowHome));
@@ -483,6 +494,7 @@ internal sealed class WatchWindowViewModel : ObservableObject, IAsyncDisposable
         OnPropertyChanged(nameof(ShowUtility));
         OnPropertyChanged(nameof(ShowPlayer));
         OnPropertyChanged(nameof(ShowPreparationProgress));
+        RefreshPlaylist();
     }
 
     private async Task SelectPlaybackSectionAsync(string section)
@@ -530,6 +542,7 @@ internal sealed class WatchWindowViewModel : ObservableObject, IAsyncDisposable
         OnPropertyChanged(nameof(IsHost));
         OnPropertyChanged(nameof(CanJoinOrCreate));
         OnPropertyChanged(nameof(PlaybackSummary));
+        RefreshPlaylist();
     }
 
     private async Task OpenUtilityAsync(AppRoute route, string title)
@@ -577,7 +590,7 @@ internal sealed class WatchWindowViewModel : ObservableObject, IAsyncDisposable
 
     private void OnWebMessageReceived(object? sender, WebMessageReceivedEventArgs args)
     {
-        if (!_room.Connected || _disposed)
+        if (_disposed)
         {
             return;
         }
@@ -595,6 +608,13 @@ internal sealed class WatchWindowViewModel : ObservableObject, IAsyncDisposable
                 return;
             }
 
+            if (source.GetString() == "biliCinemaPlaylist")
+            {
+                HandlePlaylistOverlayMessage(root, type.GetString());
+                return;
+            }
+            if (!_room.Connected) return;
+
             if (source.GetString() == "biliCinemaChat")
             {
                 HandleChatWebMessage(root, type.GetString());
@@ -602,7 +622,7 @@ internal sealed class WatchWindowViewModel : ObservableObject, IAsyncDisposable
             }
 
             if (source.GetString() != "biliCinemaPlayer" || _roomPlayer == null || _playerLoading
-                || !ShowRoom)
+                || _promotingSoloPlaylist || !ShowRoom)
             {
                 return;
             }
@@ -945,6 +965,7 @@ internal sealed class WatchWindowViewModel : ObservableObject, IAsyncDisposable
             Status = "请输入视频链接或 BV 号。";
             return;
         }
+        var startFromHome = ShowHome;
         SelectSection("Room");
         var mediaToken = await BeginMediaChangeAsync().ConfigureAwait(true);
         await ParseInputAsync(input, mediaToken)
@@ -963,6 +984,7 @@ internal sealed class WatchWindowViewModel : ObservableObject, IAsyncDisposable
                 media = MediaForPage(_roomPage)
             }).ConfigureAwait(true);
         }
+        else SelectSoloMedia(_roomPage, startFromHome);
 
         if (mediaToken.IsCancellationRequested) return;
         await StartPlaybackAsync(startPaused: true, mediaToken).ConfigureAwait(true);
@@ -990,6 +1012,7 @@ internal sealed class WatchWindowViewModel : ObservableObject, IAsyncDisposable
     {
         if (string.Equals(input, _previewResolvedInput, StringComparison.Ordinal)) return;
         PreviewFilmTitle = string.Empty;
+        _homePreviewChoices = [];
         PreviewFilmCover = null;
         PreviewFilmDuration = string.Empty;
         if (input.Length == 0)
@@ -1021,6 +1044,7 @@ internal sealed class WatchWindowViewModel : ObservableObject, IAsyncDisposable
             PreviewFilmTitle = $"{detail.VideoInfoView?.Title ?? string.Empty} · {page.Name}";
             PreviewFilmCover = detail.VideoInfoView?.CoverUrl;
             PreviewFilmDuration = page.Duration;
+            _homePreviewChoices = PlaylistChoicesFor(detail, input);
             PreviewStatus = "影片已解析";
             _previewResolvedInput = input;
         }
@@ -1061,6 +1085,7 @@ internal sealed class WatchWindowViewModel : ObservableObject, IAsyncDisposable
         FilmDuration = string.Empty;
         DurationSeconds = 1;
         SeekPositionSeconds = 0;
+        RefreshPlaylist();
         return token;
     }
 
@@ -1121,6 +1146,7 @@ internal sealed class WatchWindowViewModel : ObservableObject, IAsyncDisposable
             DurationSeconds = 1;
             SeekPositionSeconds = 0;
             Status = "影片已解析，正在准备画面…";
+            RefreshPlaylist();
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -1180,7 +1206,7 @@ internal sealed class WatchWindowViewModel : ObservableObject, IAsyncDisposable
         if (current == null || !ReferenceEquals(player, _player)) return false;
 
         var identity = await player.GetPageIdentityAsync(cancellationToken).ConfigureAwait(true);
-        if (!ReferenceEquals(player, _player)) return false;
+        if (!OwnsPlayerSelection(player)) return false;
         var uri = identity.PageUri;
         if (uri == null) return false;
         var selected = SelectPlayerPage(_roomPages, uri, identity.Cid, current);
@@ -1211,7 +1237,7 @@ internal sealed class WatchWindowViewModel : ObservableObject, IAsyncDisposable
             resolvedTitle = detail.VideoInfoView?.Title ?? string.Empty;
         }
 
-        if (!ReferenceEquals(player, _player) || MediaKey(selected) == MediaKey(current))
+        if (!OwnsPlayerSelection(player) || MediaKey(selected) == MediaKey(current))
             return false;
         var wasPlaying = _lastSnapshot?.Playing == true
             || HostPlaybackIntent(_startWhenReady,
@@ -1245,10 +1271,14 @@ internal sealed class WatchWindowViewModel : ObservableObject, IAsyncDisposable
         }
         else
         {
+            SelectSoloMedia(selected, startFromHome: false);
             await StartPlaybackAsync(!wasPlaying, cancellationToken).ConfigureAwait(true);
         }
         return true;
     }
+
+    private bool OwnsPlayerSelection(BilibiliWebPlaybackSession player) =>
+        !_promotingSoloPlaylist && ReferenceEquals(player, _player);
 
     private static bool IsTrustedPlayerUri(Uri uri)
         => uri.Scheme == Uri.UriSchemeHttps
@@ -1294,15 +1324,15 @@ internal sealed class WatchWindowViewModel : ObservableObject, IAsyncDisposable
                     && (string.IsNullOrEmpty(media.Bvid) || page.Bvid == media.Bvid)
                     && (media.Aid <= 0 || page.Avid == media.Aid));
 
-    private static Dictionary<string, object> MediaForPage(VideoPage page)
+    private static WatchRoomMedia MediaIdentityForPage(VideoPage page) => new()
     {
-        var media = new Dictionary<string, object>();
-        if (page.EpisodeId > 0) media["episodeId"] = page.EpisodeId;
-        if (page.Avid > 0) media["aid"] = page.Avid;
-        if (!string.IsNullOrEmpty(page.Bvid)) media["bvid"] = page.Bvid;
-        if (page.Cid > 0) media["cid"] = page.Cid;
-        return media;
-    }
+        EpisodeId = Math.Max(0, page.EpisodeId),
+        Aid = Math.Max(0, page.Avid),
+        Cid = Math.Max(0, page.Cid),
+        Bvid = string.IsNullOrEmpty(page.Bvid) ? null : page.Bvid
+    };
+
+    private static WatchRoomMedia MediaForPage(VideoPage page) => MediaIdentityForPage(page);
 
     private static string MediaUrl(WatchRoomMedia media)
         => media.EpisodeId > 0
@@ -1311,7 +1341,8 @@ internal sealed class WatchWindowViewModel : ObservableObject, IAsyncDisposable
                 ? $"https://www.bilibili.com/video/{media.Bvid}"
                 : $"https://www.bilibili.com/video/av{media.Aid}";
 
-    private async Task StartPlaybackAsync(bool startPaused, CancellationToken cancellationToken)
+    private async Task StartPlaybackAsync(bool startPaused, CancellationToken cancellationToken,
+        double? initialPosition = null)
     {
         if (_playerLoading)
         {
@@ -1319,11 +1350,12 @@ internal sealed class WatchWindowViewModel : ObservableObject, IAsyncDisposable
             return;
         }
 
-        _playerPreparation = PreparePlaybackAsync(startPaused, cancellationToken);
+        _playerPreparation = PreparePlaybackAsync(startPaused, initialPosition, cancellationToken);
         await _playerPreparation.ConfigureAwait(true);
     }
 
-    private async Task PreparePlaybackAsync(bool startPaused, CancellationToken cancellationToken)
+    private async Task PreparePlaybackAsync(bool startPaused, double? initialPosition,
+        CancellationToken cancellationToken)
     {
         using var preparing = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken,
             _mediaCancellation.Token);
@@ -1342,17 +1374,24 @@ internal sealed class WatchWindowViewModel : ObservableObject, IAsyncDisposable
             _playerLoading = true;
             if (_room.Connected)
             {
-                await _room.SendAsync(new { type = "ready", ready = false }, cancellationToken)
+                await SendReadinessAsync("ready", false, PlaylistMediaRevision(page), cancellationToken)
                     .ConfigureAwait(true);
             }
             StopPlayback();
             Status = "正在打开 B 站网页播放器…";
             var player = await BilibiliWebPlaybackSession.StartAsync(browser, page,
-                startPaused, cancellationToken).ConfigureAwait(true);
+                startPaused || initialPosition.HasValue, cancellationToken).ConfigureAwait(true);
             _roomPlayer = player;
+            await player.SetPlaylistAutoplayOwnerAsync(UsesPlaylistAutoplay, cancellationToken).ConfigureAwait(true);
             if (!ShowRoom)
                 await player.SetLocalPlaybackSuppressedAsync(true, cancellationToken).ConfigureAwait(true);
-            if (_resumeMediaKey == MediaKey(page) && _resumeAtSeconds > 0)
+            if (initialPosition is { } position)
+            {
+                await player.SeekAsync(position, cancellationToken).ConfigureAwait(true);
+                if (!startPaused && ShowRoom)
+                    await player.SetPausedAsync(false, cancellationToken).ConfigureAwait(true);
+            }
+            else if (_resumeMediaKey == MediaKey(page) && _resumeAtSeconds > 0)
             {
                 await player.SeekAsync(_resumeAtSeconds, cancellationToken).ConfigureAwait(true);
                 _resumeMediaKey = null;
@@ -1362,7 +1401,8 @@ internal sealed class WatchWindowViewModel : ObservableObject, IAsyncDisposable
             PlayerOpacity = 1;
             Status = startPaused ? "已就绪" : "正在播放";
             _recoveries = 0;
-            await AnnouncePlayerReadyAsync(player, cancellationToken).ConfigureAwait(true);
+            await AnnouncePlayerReadyAsync(player, cancellationToken, publishHostPlayback: !initialPosition.HasValue)
+                .ConfigureAwait(true);
             await player.SetLocalPlaybackSuppressedAsync(!ShowRoom, cancellationToken)
                 .ConfigureAwait(true);
         }
@@ -1381,19 +1421,21 @@ internal sealed class WatchWindowViewModel : ObservableObject, IAsyncDisposable
     }
 
     private async Task AnnouncePlayerReadyAsync(BilibiliWebPlaybackSession player,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, bool publishHostPlayback = true)
     {
         if (!_room.Connected || !ReferenceEquals(player, _roomPlayer)
             || !_room.IsHost && !SameMedia(_roomPage, _lastSnapshot?.Media)) return;
         _lastBuffering = await player.GetBufferingAsync(cancellationToken).ConfigureAwait(true);
-        await _room.SendAsync(new { type = "buffering", buffering = _lastBuffering }, cancellationToken)
+        var revision = PlaylistMediaRevision(_roomPage);
+        await SendReadinessAsync("buffering", _lastBuffering, revision, cancellationToken)
             .ConfigureAwait(true);
         if (_room.IsHost && ShowRoom)
         {
-            await PublishHostPlaybackAsync(player, cancellationToken).ConfigureAwait(true);
+            if (publishHostPlayback)
+                await PublishHostPlaybackAsync(player, cancellationToken).ConfigureAwait(true);
             _startWhenReady = false;
         }
-        await _room.SendAsync(new { type = "ready", ready = true }, cancellationToken).ConfigureAwait(true);
+        await SendReadinessAsync("ready", true, revision, cancellationToken).ConfigureAwait(true);
     }
 
     private async Task PublishHostPlaybackAsync(BilibiliWebPlaybackSession player,
@@ -1509,6 +1551,7 @@ internal sealed class WatchWindowViewModel : ObservableObject, IAsyncDisposable
 
     private async Task SendHostControlAsync(object message)
     {
+        if (_promotingSoloPlaylist) return;
         if (!_room.IsHost)
         {
             Status = "仅房主可调整播放；可在聊天中提出请求。";
@@ -1555,11 +1598,14 @@ internal sealed class WatchWindowViewModel : ObservableObject, IAsyncDisposable
         if (_disposed) return;
         if (creating)
         {
+            if (_isCreatingRoom) return;
             if (_room.Connected)
             {
                 RoomState = "已经在房间内；请先结束或离开当前房间。";
                 return;
             }
+            _roomCreationProgressDismissal?.Dispose();
+            _roomCreationProgressDismissal = null;
             _isCreatingRoom = true;
             _roomCreationClock.Restart();
             _roomCreationElapsedSeconds = 0;
@@ -1598,6 +1644,14 @@ internal sealed class WatchWindowViewModel : ObservableObject, IAsyncDisposable
                 _isCreatingRoom = false;
                 IsPreparing = false;
                 OnPropertyChanged(nameof(RoomCreationSummary));
+                if (!_disposed && RoomCreationPercentage == 100)
+                {
+                    _roomCreationProgressDismissal = DispatcherTimer.RunOnce(() =>
+                    {
+                        _roomCreationProgressDismissal = null;
+                        ShowRoomCreationProgress = false;
+                    }, TimeSpan.FromSeconds(3));
+                }
             }
         }
     }
@@ -1620,11 +1674,18 @@ internal sealed class WatchWindowViewModel : ObservableObject, IAsyncDisposable
         _startWhenReady = false;
     }
 
-    private async Task CreateRoomAsync()
+    private async Task CreateRoomAsync(IReadOnlyList<WatchPlaylistEntry>? playlist = null)
     {
-        if (_room.Connected)
+        if (HasRoomSession)
         {
             RoomState = "已经在房间内；请先结束或离开当前房间。";
+            return;
+        }
+
+        var input = playlist is null && !ShowRoom ? VideoInputResolver.Normalize(RoomVideoInput) : string.Empty;
+        if (ShouldHostCurrentPlaylist(playlist is not null, input))
+        {
+            await HostCurrentPlaylistAsync().ConfigureAwait(true);
             return;
         }
 
@@ -1632,7 +1693,7 @@ internal sealed class WatchWindowViewModel : ObservableObject, IAsyncDisposable
         SelectSection("Room");
         _hostInviteUrl = null;
         ReportRoomCreationProgress(new(5, "准备影片与房间状态"));
-        var input = VideoInputResolver.Normalize(RoomVideoInput);
+        if (playlist is not null) await BeginMediaChangeAsync().ConfigureAwait(true);
         if (input.Length > 0 && !string.Equals(_roomParsedInput, input, StringComparison.Ordinal))
         {
             var mediaToken = await BeginMediaChangeAsync().ConfigureAwait(true);
@@ -1653,26 +1714,17 @@ internal sealed class WatchWindowViewModel : ObservableObject, IAsyncDisposable
                 : await _player.GetPositionAsync(_lifetime.Token).ConfigureAwait(true);
             var resumePlaying = selectedPage != null && (_player == null
                 || !await _player.GetPausedAsync(_lifetime.Token).ConfigureAwait(true));
-            ReportRoomCreationProgress(new(20, "连接云端房间服务"));
-            _connectAddress = CloudRoomAddress;
-            ReportRoomCreationProgress(new(35, "创建云端房间"));
-            var snapshot = await _room.ConnectAsync(_connectAddress, create: true, null,
-                _lifetime.Token).ConfigureAwait(true);
-            ClearRoomChat();
-            _lastVersion = -1;
-            UpdateRoomMemberCount(snapshot);
-            RoomState = "云端房间已创建，正在准备邀请…";
-            ReportRoomCreationProgress(new(70, "云端房间已创建"));
-            ServiceAddress = CloudRoomAddress;
+            var snapshot = await ConnectHostedRoomAsync().ConfigureAwait(true);
+            ClearLocalPlaylist();
             _startWhenReady = resumePlaying;
-            _hostInviteUrl = $"{CloudRoomAddress}?room={Uri.EscapeDataString(_room.RoomCode!)}";
-            InviteText = string.Empty;
-            RoomState = selectedPage == null
+            EnableHostInvitation(selectedPage == null && playlist is null
                 ? "空房间已创建，等待房主选择影片。"
-                : "房间已创建，可邀请最多 4 位好友加入。";
-            OnPropertyChanged(nameof(CanControl));
-            NotifyRoomMembershipChanged();
-            OnPropertyChanged(nameof(RoomRoleText));
+                : "房间已创建，可邀请最多 4 位好友加入。");
+            if (playlist is not null)
+            {
+                await StartRoomPlaylistAsync(snapshot, playlist).ConfigureAwait(true);
+                return;
+            }
             if (selectedPage != null)
             {
                 ReportRoomCreationProgress(new(95, "同步影片与播放状态"));
@@ -1712,6 +1764,31 @@ internal sealed class WatchWindowViewModel : ObservableObject, IAsyncDisposable
         {
             IsPreparing = false;
         }
+    }
+
+    private async Task<WatchRoomSnapshot> ConnectHostedRoomAsync()
+    {
+        ReportRoomCreationProgress(new(20, "连接云端房间服务"));
+        _connectAddress = CloudRoomAddress;
+        ReportRoomCreationProgress(new(35, "创建云端房间"));
+        var snapshot = await _room.ConnectAsync(_connectAddress, create: true, null,
+            _lifetime.Token).ConfigureAwait(true);
+        ClearRoomChat();
+        UpdateRoomMemberCount(snapshot);
+        RoomState = "云端房间已创建，正在准备邀请…";
+        ReportRoomCreationProgress(new(70, "云端房间已创建"));
+        ServiceAddress = CloudRoomAddress;
+        return snapshot;
+    }
+
+    private void EnableHostInvitation(string status)
+    {
+        _hostInviteUrl = $"{CloudRoomAddress}?room={Uri.EscapeDataString(_room.RoomCode!)}";
+        InviteText = string.Empty;
+        RoomState = status;
+        OnPropertyChanged(nameof(CanControl));
+        NotifyRoomMembershipChanged();
+        OnPropertyChanged(nameof(RoomRoleText));
     }
 
     private async Task JoinRoomAsync()
@@ -1792,7 +1869,9 @@ internal sealed class WatchWindowViewModel : ObservableObject, IAsyncDisposable
         }
     }
 
-    private async Task LeaveRoomAsync()
+    private Task LeaveRoomAsync() => LeaveRoomAsync(keepSoloPlaylist: false);
+
+    private async Task LeaveRoomAsync(bool keepSoloPlaylist)
     {
         if (_roomSessionCancellation is { } session)
             await session.CancelAsync().ConfigureAwait(true);
@@ -1810,10 +1889,10 @@ internal sealed class WatchWindowViewModel : ObservableObject, IAsyncDisposable
         }
 
         await _room.LeaveAsync().ConfigureAwait(true);
-        ResetRoomState();
+        ResetRoomState(keepSoloPlaylist);
     }
 
-    private void ResetRoomState()
+    private void ResetRoomState(bool keepSoloPlaylist = false)
     {
         if (!_isCreatingRoom) ShowRoomCreationProgress = false;
         ClearRoomChat();
@@ -1824,6 +1903,13 @@ internal sealed class WatchWindowViewModel : ObservableObject, IAsyncDisposable
         _lastAppliedSyncRevision = -1;
         _pendingHostMediaKey = null;
         _startWhenReady = false;
+        FinishPlaylistWrite(false);
+        if (!keepSoloPlaylist)
+        {
+            _playlistLoadFailed = false;
+            _endedPlaylistPlayer = null;
+            ClearLocalPlaylist();
+        }
         _hostInviteUrl = null;
         SyncStatus = string.Empty;
         RoomState = "未加入房间，可继续单人播放。";
@@ -1897,10 +1983,17 @@ internal sealed class WatchWindowViewModel : ObservableObject, IAsyncDisposable
                 return;
             }
 
+            var before = _lastSnapshot;
             _lastSnapshot = snapshot;
+            ApplyPlaylistState(before, snapshot);
             _lastSnapshotReceivedAtUnixMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
             UpdateRoomMemberCount(snapshot);
             RoomState = DescribeRoom(snapshot, _room.Connected);
+            if (_promotingSoloPlaylist)
+            {
+                _lastVersion = snapshot.Version;
+                return;
+            }
             if (snapshot.Media is not { } media)
             {
                 if (!_room.IsHost && (_roomPage != null || _playerLoading || ParseCommand.IsRunning))
@@ -1916,10 +2009,18 @@ internal sealed class WatchWindowViewModel : ObservableObject, IAsyncDisposable
                 _pendingHostMediaKey = null;
             }
 
-            if (!await EnsureSnapshotPlayerAsync(media, snapshot, cancellationToken).ConfigureAwait(true))
+            if (_playlistLoadFailed && !retryMedia && IsQueueSelection(media, snapshot))
             {
+                _lastVersion = snapshot.Version;
                 return;
             }
+
+            if (!await EnsureSnapshotPlayerAsync(media, snapshot, cancellationToken).ConfigureAwait(true))
+            {
+                UpdatePlaylistLoadResult(false);
+                return;
+            }
+            UpdatePlaylistLoadResult(true);
 
             cancellationToken.ThrowIfCancellationRequested();
             _lastVersion = snapshot.Version;
@@ -1967,23 +2068,24 @@ internal sealed class WatchWindowViewModel : ObservableObject, IAsyncDisposable
         // already running. Await it, then reconcile this accepted snapshot.
         await _playerPreparation.WaitAsync(cancellationToken).ConfigureAwait(true);
 
-        if (_player == null)
+        if (_player == null || !PlayerReady)
         {
-            await StartPlaybackAsync(true, cancellationToken).ConfigureAwait(true);
+            var initialPosition = IsQueueSelection(media, snapshot) ? snapshot.PositionSeconds : (double?)null;
+            await StartPlaybackAsync(true, cancellationToken, initialPosition).ConfigureAwait(true);
         }
         else if (snapshot.FindMember(_room.MemberId)?.Ready != true)
         {
-            await _room.SendAsync(new { type = "ready", ready = true }, cancellationToken)
+            await SendReadinessAsync("ready", true, PlaylistMediaRevision(_roomPage), cancellationToken)
                 .ConfigureAwait(true);
         }
-        return _player != null;
+        return PlayerReady && _player != null;
     }
 
     private async Task CorrectPlaybackAsync(WatchRoomSnapshot snapshot, CancellationToken cancellationToken,
         bool forceSync = false)
     {
         var player = _roomPlayer;
-        if (player == null || _playerLoading || !SameMedia(_roomPage, snapshot.Media))
+        if (_promotingSoloPlaylist || player == null || _playerLoading || !SameMedia(_roomPage, snapshot.Media))
         {
             return;
         }
@@ -2068,8 +2170,10 @@ internal sealed class WatchWindowViewModel : ObservableObject, IAsyncDisposable
         Dispatcher.UIThread.Post(() =>
         {
             if (token.IsCancellationRequested || connectionToken.IsCancellationRequested
-                || _disposed || _room.Connected) return;
+                || _disposed || _room.Connected || _promotingSoloPlaylist) return;
             _pendingHostMediaKey = null;
+            FinishPlaylistWrite(false);
+            _endedPlaylistPlayer = null;
             _roomMemberCount = 0;
             OnPropertyChanged(nameof(RoomParticipantText));
             OnPropertyChanged(nameof(MemberCountDisplay));
@@ -2182,7 +2286,7 @@ internal sealed class WatchWindowViewModel : ObservableObject, IAsyncDisposable
                     OnPropertyChanged(nameof(RoomCreationSummary));
                 }
                 var player = _player;
-                if (player == null || _playerLoading)
+                if (player == null || _playerLoading || _promotingSoloPlaylist)
                 {
                     continue;
                 }
@@ -2206,6 +2310,13 @@ internal sealed class WatchWindowViewModel : ObservableObject, IAsyncDisposable
                 try
                 {
                     await player.MaintainSurfaceAsync(cancellationToken).ConfigureAwait(true);
+                    if (await HandlePlaylistEndAsync(player, mediaToken).ConfigureAwait(true))
+                    {
+                        if (++ticks % 30 == 0 && _room.Connected)
+                            await _room.PingAsync(cancellationToken).ConfigureAwait(true);
+                        continue;
+                    }
+                    NotePlaylistPlaybackResumed(player);
                     if (await RefreshPlayerSelectionAsync(player, cancellationToken)
                         .ConfigureAwait(true))
                     {
@@ -2230,7 +2341,7 @@ internal sealed class WatchWindowViewModel : ObservableObject, IAsyncDisposable
                         Status = buffering ? "播放器正在缓冲音视频…" : "音视频缓冲完成。";
                         if (_room.Connected)
                         {
-                            await _room.SendAsync(new { type = "buffering", buffering }, cancellationToken)
+                            await SendReadinessAsync("buffering", buffering, PlaylistMediaRevision(_roomPage), cancellationToken)
                                 .ConfigureAwait(true);
                         }
                     }
@@ -2317,10 +2428,11 @@ internal sealed class WatchWindowViewModel : ObservableObject, IAsyncDisposable
             if (_recoveries >= 2)
             {
                 if (_room.Connected)
-                    await _room.SendAsync(new { type = "ready", ready = false }, cancellationToken)
+                    await SendReadinessAsync("ready", false, PlaylistMediaRevision(page), cancellationToken)
                         .ConfigureAwait(true);
                 Status = "播放已结束，或网页播放器恢复失败。可重新播放。";
                 StopPlayback();
+                UpdatePlaylistLoadResult(false);
                 return;
             }
             _recoveries++;
@@ -2333,7 +2445,7 @@ internal sealed class WatchWindowViewModel : ObservableObject, IAsyncDisposable
                     _startWhenReady = _lastSnapshot?.Playing == true
                         || HostPlaybackIntent(_startWhenReady, false, _lastSnapshot);
                 }
-                await _room.SendAsync(new { type = "ready", ready = false }, cancellationToken)
+                await SendReadinessAsync("ready", false, PlaylistMediaRevision(page), cancellationToken)
                     .ConfigureAwait(true);
             }
             if (browser == null)
@@ -2344,6 +2456,7 @@ internal sealed class WatchWindowViewModel : ObservableObject, IAsyncDisposable
             var player = await BilibiliWebPlaybackSession.StartAsync(browser, page,
                 startPaused: true, cancellationToken).ConfigureAwait(true);
             _roomPlayer = player;
+            await player.SetPlaylistAutoplayOwnerAsync(UsesPlaylistAutoplay, cancellationToken).ConfigureAwait(true);
             if (!ShowRoom)
                 await player.SetLocalPlaybackSuppressedAsync(true, cancellationToken).ConfigureAwait(true);
             if (!_room.Connected || _room.IsHost)
@@ -2372,6 +2485,7 @@ internal sealed class WatchWindowViewModel : ObservableObject, IAsyncDisposable
             _resumeMediaKey = MediaKey(page);
             _resumeAtSeconds = _lastPosition;
             Status = "网页播放器恢复失败；若登录已过期，请重新扫码后继续。";
+            UpdatePlaylistLoadResult(false);
         }
         finally
         {
@@ -2411,6 +2525,8 @@ internal sealed class WatchWindowViewModel : ObservableObject, IAsyncDisposable
         }
 
         _disposed = true;
+        _roomCreationProgressDismissal?.Dispose();
+        _roomCreationProgressDismissal = null;
         try
         {
             await _lifetime.CancelAsync().ConfigureAwait(true);
@@ -2433,6 +2549,7 @@ internal sealed class WatchWindowViewModel : ObservableObject, IAsyncDisposable
             _room.HostActionReceived -= OnRoomHostActionReceived;
             _room.Disconnected -= OnRoomDisconnected;
             _room.Closed -= OnRoomClosed;
+            _room.PlaylistRejected -= OnPlaylistRejected;
             try
             {
                 await _room.DisposeAsync().ConfigureAwait(true);

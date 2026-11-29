@@ -33,6 +33,7 @@ internal sealed partial class WatchWindow : Window
                 window.__biliCinemaEscapeHook = true;
                 window.addEventListener('keydown', event => {
                     if (event.key === 'Escape'
+                        && !window.__biliCinemaPlaylistUi?.isOpen()
                         && !window.__biliCinemaChatUi?.host?.classList.contains('bc-open')) {
                         window.__biliCinemaEscapeRequested = true;
                         if (typeof invokeCSharpAction === 'function')
@@ -45,8 +46,11 @@ internal sealed partial class WatchWindow : Window
             const root = window.__biliCinemaPlayerRoot;
             const chat = window.__biliCinemaChatUi;
             const chatMissing = !chat?.host?.isConnected || !root?.contains(chat.host);
+            const playlist = window.__biliCinemaPlaylistUi;
+            const playlistMissing = !playlist?.host?.isConnected || !root?.contains(playlist.host);
             return (document.fullscreenElement ? 1 : 0) + (exit ? 2 : 0)
-                + (chatMissing ? 4 : 0) + (window.__biliCinemaUpdateViewport ? 0 : 8);
+                + (chatMissing ? 4 : 0) + (window.__biliCinemaUpdateViewport ? 0 : 8)
+                + (playlistMissing ? 16 : 0);
         })()
         """;
     private const string ToggleDanmakuScript = """
@@ -85,6 +89,8 @@ internal sealed partial class WatchWindow : Window
     private int _lastChatMemberCount = -1;
     private bool _lastChatFullscreen;
     private bool _lastChatInRoom;
+    private int _lastPlaylistRevision = -1;
+    private bool _lastPlaylistFullscreen;
     private bool _windowClosing;
     private bool _closeConfirmed;
     private bool _closeInProgress;
@@ -262,6 +268,7 @@ internal sealed partial class WatchWindow : Window
             return;
         }
         _altChatPending = false;
+        if (TryDismissDockedPlaylist(args)) return;
         if (!_isFullscreen && _viewModel.ShowRoom && _viewModel.DockedChatOpen
             && args.Key == Key.Escape)
         {
@@ -357,6 +364,7 @@ internal sealed partial class WatchWindow : Window
         _checkingFullscreen = true;
         var chatMissing = false;
         var viewportMissing = false;
+        var playlistMissing = false;
         try
         {
             var result = await CurrentBrowser.InvokeScript(FullscreenStateScript).ConfigureAwait(true);
@@ -368,6 +376,7 @@ internal sealed partial class WatchWindow : Window
             var state = int.TryParse(result?.Trim('"'), out var parsed) ? parsed : 0;
             chatMissing = (state & 4) != 0;
             viewportMissing = (state & 8) != 0;
+            playlistMissing = (state & 16) != 0;
             var wantsFullscreen = (state & 1) != 0;
             if ((state & 2) != 0 && _isFullscreen)
             {
@@ -412,6 +421,7 @@ internal sealed partial class WatchWindow : Window
             {
                 await RefreshPlayerViewportAsync(viewportMissing).ConfigureAwait(true);
                 await RefreshChatOverlayAsync(chatMissing).ConfigureAwait(true);
+                await RefreshPlaylistOverlayAsync(playlistMissing).ConfigureAwait(true);
             }
             finally
             {
@@ -552,13 +562,17 @@ internal sealed partial class WatchWindow : Window
         this.FindControl<Grid>("ViewerHeader")!.IsVisible = !_isFullscreen;
         this.FindControl<StackPanel>("PlaybackToolbar")!.IsVisible = !_isFullscreen;
         this.FindControl<Border>("DockedChat")!.IsVisible = !_isFullscreen
-            && _viewModel.ShowRoom && _viewModel.IsInRoom && _viewModel.DockedChatOpen;
+            && _viewModel.ShowRoom && _viewModel.IsInRoom && _viewModel.DockedChatOpen
+            && !_viewModel.DockedPlaylistOpen;
+        this.FindControl<ThemeVariantScope>("DockedPlaylist")!.IsVisible = !_isFullscreen
+            && _viewModel.ShowRoom && _viewModel.DockedPlaylistOpen;
     }
 
     private void OnWatchPropertyChanged(object? sender, PropertyChangedEventArgs args)
     {
         if (args.PropertyName is nameof(WatchWindowViewModel.ShowRoom)
-            or nameof(WatchWindowViewModel.IsInRoom) or nameof(WatchWindowViewModel.DockedChatOpen))
+            or nameof(WatchWindowViewModel.IsInRoom) or nameof(WatchWindowViewModel.DockedChatOpen)
+            or nameof(WatchWindowViewModel.DockedPlaylistOpen))
             ApplyViewerLayout();
         if (args.PropertyName == nameof(WatchWindowViewModel.DockedChatOpen)
             && !_isFullscreen && _viewModel.ShowRoom && _viewModel.IsInRoom && _viewModel.DockedChatOpen)

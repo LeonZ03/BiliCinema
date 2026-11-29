@@ -46,6 +46,7 @@ Windows 从本仓库 Release 检查更新，下载并校验后保存任务、退
 - [测试说明](docs/testing/README.md)
 - [验证与回滚](docs/operations/verification-and-rollback.md)
 - [云端房间部署](cloud/DEPLOYMENT.md)
+- [片单交互设计](docs/design-docs/playlist-ui.md)
 - [构建脚本](build-windows.cmd)
 
 Windows x64 开发电脑可运行 `build-windows.cmd` 构建单文件程序；构建需要 .NET 10 SDK。源码也可通过 `dotnet run --project DownKyi/DownKyi.csproj` 运行。

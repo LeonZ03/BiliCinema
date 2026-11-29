@@ -128,7 +128,8 @@ public partial class SettingsManager
                 user.SubKey),
             new WindowApplicationSettings(window.Width, window.Height, window.X, window.Y))
         {
-            RoomNickname = _appSettings.RoomNickname
+            RoomNickname = _appSettings.RoomNickname,
+            WatchPlaylistDraft = _appSettings.WatchPlaylistDraft
         };
 
     }
@@ -144,6 +145,8 @@ public partial class SettingsManager
             {
                 SetProperty(_appSettings.SchemaVersion, validated.SchemaVersion, value => _appSettings.SchemaVersion = value);
                 SetProperty(_appSettings.RoomNickname, validated.RoomNickname, value => _appSettings.RoomNickname = value);
+                SetProperty(_appSettings.WatchPlaylistDraft, validated.WatchPlaylistDraft,
+                    value => _appSettings.WatchPlaylistDraft = value);
                 SetThemeMode(validated.Basic.ThemeMode);
                 SetAfterDownloadOperation(validated.Basic.AfterDownload);
                 SetIsListenClipboard(validated.Basic.IsListenClipboard);

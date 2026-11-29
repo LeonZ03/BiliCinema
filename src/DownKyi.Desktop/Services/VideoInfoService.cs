@@ -171,6 +171,7 @@ internal class VideoInfoService : IInfoService
                 Order = order,
                 Name = name,
                 Duration = "N/A",
+                MetadataDurationSeconds = page.Duration,
                 Page = page.Page,
                 LoadTagsAsync = currentToken =>
                     _tagProvider.GetTagsAsync(_videoView.Bvid, page.Cid, currentToken)
@@ -293,6 +294,7 @@ internal class VideoInfoService : IInfoService
                 Order = order++,
                 Name = p.Part,
                 Duration = "N/A",
+                MetadataDurationSeconds = p.Duration,
                 Owner = owner,
                 Page = p.Page,
                 PublishTime = dateTime.ToString(timeFormat, CultureInfo.CurrentCulture),
@@ -317,6 +319,7 @@ internal class VideoInfoService : IInfoService
             Order = order,
             Name = episode.Title,
             Duration = "N/A",
+            MetadataDurationSeconds = episode.Page.Duration > 0 ? episode.Page.Duration : episode.Arc.Duration,
             Owner = _videoView?.Owner ?? new VideoOwner { Name = "", Face = "", Mid = -1 },
             Page = episode.Page.Page,
             LoadTagsAsync = currentToken =>

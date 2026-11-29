@@ -1,3 +1,7 @@
+using Avalonia.Controls;
+using Avalonia.LogicalTree;
+using Avalonia.Media;
+using Avalonia.Styling;
 using DownKyi.Application.Diagnostics;
 using DownKyi.Application.Lifetime;
 using DownKyi.Composition;
@@ -7,16 +11,84 @@ using DownKyi.Desktop.Composition;
 using DownKyi.Infrastructure.Downloads;
 using DownKyi.Infrastructure.Logging;
 using DownKyi.Services.Account;
+using DownKyi.Services.Watch;
 using DownKyi.ViewModels;
+using DownKyi.Views;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace DownKyi.Desktop.Tests;
 
 public sealed class WatchWindowInteractionTests
 {
+    [Avalonia.Headless.XUnit.AvaloniaFact]
+    public Task CompletedRoomCreationProgressIsVisibleBrieflyThenHides()
+    {
+        return AvaloniaTestDispatcher.RunAsync(async () =>
+        {
+            var harness = CreateHarness();
+            await using var cleanup = harness.ConfigureAwait(true);
+            var viewModel = harness.ViewModel;
+            var hidden = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            viewModel.PropertyChanged += (_, args) =>
+            {
+                if (args.PropertyName == nameof(viewModel.ShowRoomCreationProgress) && !viewModel.ShowRoomCreationProgress)
+                    hidden.TrySetResult();
+            };
+            const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+            var run = typeof(WatchWindowViewModel).GetMethod("RunRoomOperationAsync", flags);
+            var report = typeof(WatchWindowViewModel).GetMethod("ReportRoomCreationProgress", flags);
+            Assert.NotNull(run);
+            Assert.NotNull(report);
+            Func<Task> create = () =>
+            {
+                report.Invoke(viewModel, [new RoomCreationProgress(100, "房间已创建，可以复制邀请")]);
+                return Task.CompletedTask;
+            };
+
+            await Assert.IsAssignableFrom<Task>(run.Invoke(viewModel, [create, true])).ConfigureAwait(true);
+            Assert.Equal(100, viewModel.RoomCreationPercentage);
+            Assert.True(viewModel.ShowRoomCreationProgress);
+            await hidden.Task.WaitAsync(TimeSpan.FromSeconds(8), TestContext.Current.CancellationToken).ConfigureAwait(true);
+            Assert.False(viewModel.ShowRoomCreationProgress);
+        });
+    }
+
+    [Avalonia.Headless.XUnit.AvaloniaFact]
+    public Task RoomPlaylistUsesDarkSurfaceAndTextWhenTheMainWindowIsLight()
+    {
+        return AvaloniaTestDispatcher.RunAsync(async () =>
+        {
+            var application = DesktopTestResources.EnsureProductThemeResources();
+            var previous = application.RequestedThemeVariant;
+            var harness = CreateHarness();
+            await using var cleanup = harness.ConfigureAwait(true);
+            try
+            {
+                application.RequestedThemeVariant = ThemeVariant.Light;
+                var window = new WatchWindow(harness.ViewModel, new TestApplicationLifecycle(),
+                    NullLogger<WatchWindow>.Instance)
+                { RequestedThemeVariant = ThemeVariant.Light };
+                var scope = window.FindControl<ThemeVariantScope>("DockedPlaylist");
+                Assert.NotNull(scope);
+                var room = Assert.Single(scope.GetLogicalDescendants().OfType<WatchPlaylistPanel>());
+                var home = Assert.Single(window.GetLogicalDescendants().OfType<WatchPlaylistPanel>(),
+                    panel => panel != room);
+
+                Assert.Equal(Colors.White, PlaylistBackground(home));
+                Assert.Equal(Color.Parse("#FF0F0F0F"), PlaylistBackground(room));
+                Assert.Equal(Color.Parse("#FFF1F1F1"), Assert.IsAssignableFrom<ISolidColorBrush>(room.Foreground).Color);
+            }
+            finally { application.RequestedThemeVariant = previous; }
+        });
+    }
+
+    private static Color PlaylistBackground(WatchPlaylistPanel panel) =>
+        Assert.IsAssignableFrom<ISolidColorBrush>(Assert.IsType<Border>(panel.Content).Background).Color;
+
     [Avalonia.Headless.XUnit.AvaloniaFact]
     public Task PendingDownloadAndPlayerPreparationDoNotBlockNavigationOrReloadDownloads()
     {

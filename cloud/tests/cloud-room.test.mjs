@@ -129,6 +129,206 @@ test("only the room creator can create, hosts own playback controls, and capacit
   host.socket.close();
 });
 
+test("playlist edits are host-only, revisioned, persisted in late join snapshots, and media transitions require current readiness", async () => {
+  const { host, welcome } = await createRoom();
+  const { guest, welcome: guestWelcome } = await join(welcome.roomCode);
+  const items = [
+    { media: { episodeId: 11, cid: 101 }, title: "First", cover: "https://i0.hdslb.com/bfs/archive/cover.jpg" },
+    { media: { cid: 202, aid: 22 }, title: "Second", durationSeconds: 120 },
+    { media: { bvid: "BV1234567890" }, title: "Third" },
+  ];
+  let version = guestWelcome.snapshot.version;
+  const apply = async (peer, command) => {
+    send(peer, command);
+    const result = await message(host, value => value.type === "snapshot" && value.snapshot.version > version);
+    version = result.snapshot.version;
+    return result.snapshot;
+  };
+  send(guest, { type: "playlistSet", revision: 0, items, autoplay: true });
+  assert.deepEqual(await nextError(guest), { type: "error", code: "host_only", requestType: "playlistSet" });
+  let snapshot = await apply(host, { type: "playlistSet", revision: 0, items, autoplay: true });
+  assert.equal(snapshot.playlist.revision, 1);
+  assert.equal(snapshot.playlist.items.length, 3);
+  send(host, { type: "playlistSet", revision: 0, items, autoplay: true });
+  assert.equal((await nextError(host)).code, "playlist_conflict");
+
+  const { welcome: late } = await join(welcome.roomCode);
+  assert.deepEqual(late.snapshot.playlist.items, items);
+  assert.equal(late.snapshot.playlist.revision, 1);
+  version = late.snapshot.version;
+
+  snapshot = await apply(host, { type: "playlistPlay", revision: 1, mediaRevision: 0, index: 1 });
+  assert.equal(snapshot.playlist.revision, 2);
+  assert.equal(snapshot.media.cid, 202);
+  assert.equal(snapshot.mediaRevision, 1);
+  assert.equal(snapshot.positionSeconds, 0);
+  assert.equal(snapshot.playlist.items.length, 2);
+  assert.equal(snapshot.waitingForReady, true);
+  send(host, { type: "sync", media: { cid: 202, aid: 22 }, positionSeconds: 90, rate: 1, playing: true });
+  assert.equal((await nextError(host)).code, "media_changed", "an old same-media history sync cannot override a queued start at zero");
+  assert.equal(snapshot.positionSeconds, 0);
+  send(host, { type: "ready", ready: true });
+  snapshot = (await message(host, value => value.type === "snapshot" && value.snapshot.version > version)).snapshot;
+  version = snapshot.version;
+  assert.equal(snapshot.playing, false, "legacy readiness cannot release a playlist media transition");
+  send(host, { type: "ready", ready: true, mediaRevision: 0 });
+  assert.equal((await nextError(host)).code, "media_changed");
+  snapshot = await apply(host, { type: "ready", ready: true, mediaRevision: 1 });
+  assert.equal(snapshot.playing, true);
+  snapshot = await apply(host, { type: "ready", ready: false });
+  assert.equal(snapshot.waitingForReady, true);
+  snapshot = await apply(host, { type: "ready", ready: true });
+  assert.equal(snapshot.playing, true, "legacy readiness remains compatible after the media transition is released");
+  host.socket.close();
+  guest.socket.close();
+});
+
+test("playlist auto advance occurs once, stop marks finished, and manual selection keeps other queue order", async () => {
+  const { host, welcome } = await createRoom();
+  const items = [1, 2, 3, 4].map(aid => ({ media: { aid }, title: `Episode ${aid}` }));
+  let version = welcome.snapshot.version;
+  const apply = async command => {
+    send(host, command);
+    const result = await message(host, value => (value.type === "snapshot" && value.snapshot.version > version) || value.type === "error");
+    assert.equal(result.type, "snapshot", `${command.type} failed: ${result.code}`);
+    version = result.snapshot.version;
+    return result.snapshot;
+  };
+  let snapshot = await apply({ type: "playlistSet", revision: 0, items, autoplay: true, start: true });
+  assert.equal(snapshot.playlist.revision, 1);
+  assert.equal(snapshot.playlist.current.title, "Episode 1");
+  assert.deepEqual(snapshot.playlist.items, items.slice(1));
+  const endedRevision = snapshot.mediaRevision;
+  snapshot = await apply({ type: "playlistEnded", mediaRevision: endedRevision });
+  assert.equal(snapshot.media.aid, 2);
+  assert.equal(snapshot.playlist.revision, 2);
+  assert.equal(snapshot.mediaRevision, endedRevision + 1);
+  assert.equal(snapshot.waitingForReady, true);
+  send(host, { type: "playlistEnded", mediaRevision: endedRevision });
+  assert.equal((await nextError(host)).code, "media_changed");
+  snapshot = await apply({ type: "ready", ready: true, mediaRevision: snapshot.mediaRevision });
+  assert.equal(snapshot.playing, true);
+
+  snapshot = await apply({ type: "playlistPlay", revision: 2, mediaRevision: snapshot.mediaRevision, index: 0 });
+  assert.equal(snapshot.media.aid, 3);
+  assert.deepEqual(snapshot.playlist.items.map(item => item.media.aid), [4]);
+  assert.equal(snapshot.playlist.revision, 3);
+  snapshot = await apply({ type: "playlistEnded", mediaRevision: snapshot.mediaRevision });
+  assert.equal(snapshot.media.aid, 4, "the remaining queue item is sliced exactly once");
+  snapshot = await apply({ type: "playlistEnded", mediaRevision: snapshot.mediaRevision });
+  assert.equal(snapshot.media.aid, 4, "stopping does not replace the last media");
+  assert.equal(snapshot.playlist.finished, true);
+  assert.equal(snapshot.playlist.items.length, 0);
+  const stoppedVersion = snapshot.version;
+  send(host, { type: "playlistEnded", mediaRevision: snapshot.mediaRevision });
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(host.messages.some(value => value.type === "snapshot" && value.snapshot.version > stoppedVersion), false, "duplicate natural end is idempotent");
+  host.socket.close();
+});
+
+test("legacy select consumes matching playlist metadata and leaves the other waiting items in order", async () => {
+  const { host, welcome } = await createRoom();
+  const items = [
+    { media: { episodeId: 10, cid: 100, aid: 1000 }, title: "Episode metadata" },
+    { media: { cid: 200 }, title: "Next" },
+    { media: { bvid: "BV1234567890", aid: 3000 }, title: "Last" },
+  ];
+  send(host, { type: "playlistSet", revision: 0, items, autoplay: true });
+  const set = await message(host, value => value.type === "snapshot" && value.snapshot.playlist.revision === 1);
+  send(host, { type: "select", media: { cid: 100 } });
+  const selected = await message(host, value => value.type === "snapshot" && value.snapshot.version > set.snapshot.version);
+  assert.equal(selected.snapshot.playlist.current.title, "Episode metadata");
+  assert.deepEqual(selected.snapshot.playlist.items, items.slice(1));
+  assert.equal(selected.snapshot.mediaRevision, 1);
+  assert.equal(selected.snapshot.playlist.revision, 2);
+  host.socket.close();
+});
+
+test("normal selections retain an appended queue through replacement, and ended advances without playlist current metadata", async () => {
+  const { host, welcome } = await createRoom();
+  send(host, { type: "select", media: { aid: 10 } });
+  const firstSelection = await message(host, value => value.type === "snapshot" && value.snapshot.media?.aid === 10);
+  send(host, { type: "playlistSet", revision: 0, items: [{ media: { aid: 10 }, title: "Duplicate current" }], autoplay: true });
+  assert.equal((await nextError(host)).code, "playlist_duplicate");
+
+  const items = [{ media: { aid: 20 }, title: "Queued one" }, { media: { aid: 30 }, title: "Queued two" }];
+  send(host, { type: "playlistSet", revision: 0, items, autoplay: true });
+  const queued = await message(host, value => value.type === "snapshot" && value.snapshot.playlist.revision === 1);
+  assert.equal(queued.snapshot.playlist.current, null);
+  assert.equal(queued.snapshot.media.aid, 10);
+
+  send(host, { type: "select", media: { aid: 99 } });
+  const replaced = await message(host, value => value.type === "snapshot" && value.snapshot.version > queued.snapshot.version);
+  assert.equal(replaced.snapshot.playlist.current, null);
+  assert.deepEqual(replaced.snapshot.playlist.items, items);
+  send(host, { type: "playlistEnded", mediaRevision: replaced.snapshot.mediaRevision });
+  const advanced = await message(host, value => value.type === "snapshot" && value.snapshot.version > replaced.snapshot.version);
+  assert.equal(advanced.snapshot.media.aid, 20);
+  assert.equal(advanced.snapshot.playlist.current.title, "Queued one");
+  assert.deepEqual(advanced.snapshot.playlist.items, items.slice(1));
+  assert.ok(advanced.snapshot.mediaRevision > firstSelection.snapshot.mediaRevision);
+  host.socket.close();
+});
+
+test("finished remains set until playback restarts, and replayed media can end again with autoplay disabled", async () => {
+  const { host, welcome } = await createRoom();
+  let version = welcome.snapshot.version;
+  const apply = async command => {
+    send(host, command);
+    const result = await message(host, value => (value.type === "snapshot" && value.snapshot.version > version) || value.type === "error");
+    assert.equal(result.type, "snapshot", `${command.type} failed: ${result.code}`);
+    version = result.snapshot.version;
+    return result.snapshot;
+  };
+  let snapshot = await apply({
+    type: "playlistSet", revision: 0, autoplay: false, start: true,
+    items: [{ media: { aid: 1 }, title: "Current" }, { media: { aid: 2 }, title: "Waiting" }],
+  });
+  snapshot = await apply({ type: "ready", ready: true, mediaRevision: snapshot.mediaRevision });
+  assert.equal(snapshot.playing, true);
+  const mediaRevision = snapshot.mediaRevision;
+
+  snapshot = await apply({ type: "playlistEnded", mediaRevision });
+  assert.equal(snapshot.playlist.finished, true);
+  assert.equal(snapshot.media.aid, 1);
+  assert.equal(snapshot.playlist.items[0].media.aid, 2);
+
+  snapshot = await apply({ type: "play" });
+  assert.equal(snapshot.playing, true);
+  assert.equal(snapshot.playlist.finished, false);
+  snapshot = await apply({ type: "playlistEnded", mediaRevision });
+  assert.equal(snapshot.playlist.finished, true, "a second natural end of the replay is processed");
+  assert.equal(snapshot.media.aid, 1);
+  assert.equal(snapshot.playlist.items[0].media.aid, 2, "autoplay false still requires explicit continuation");
+
+  snapshot = await apply({ type: "playlistSet", revision: snapshot.playlist.revision, items: snapshot.playlist.items, autoplay: true });
+  assert.equal(snapshot.playlist.finished, true, "editing a stopped queue does not itself resume playback");
+  snapshot = await apply({ type: "play" });
+  assert.equal(snapshot.playlist.finished, false);
+  snapshot = await apply({ type: "playlistEnded", mediaRevision });
+  assert.equal(snapshot.media.aid, 2);
+  assert.equal(snapshot.playlist.finished, false);
+  host.socket.close();
+});
+
+test("playlist rejects duplicates and unsafe covers while a maximum valid set fits old snapshot limits", async () => {
+  const { host, welcome } = await createRoom();
+  const invalid = (items, requestType = "playlistSet") => send(host, { type: requestType, revision: 0, items, autoplay: true });
+  invalid([{ media: { cid: 1, aid: 1 }, title: "A" }, { media: { cid: 1 }, title: "B" }]);
+  assert.equal((await nextError(host)).code, "playlist_duplicate");
+  invalid([{ media: { aid: 1 }, title: "A", cover: "https://evil.example/a.jpg" }]);
+  assert.equal((await nextError(host)).code, "playlist_invalid");
+  const items = Array.from({ length: 20 }, (_, index) => ({
+    media: { aid: index + 1 }, title: "😀".repeat(40),
+    cover: `https://i0.hdslb.com/bfs/archive/${String(index).padStart(2, "0")}${"x".repeat(153)}.jpg`,
+  }));
+  send(host, { type: "playlistSet", revision: 0, items, autoplay: true });
+  const snapshot = await message(host, value => value.type === "snapshot" && value.snapshot.playlist.revision === 1);
+  assert.ok(new TextEncoder().encode(JSON.stringify(snapshot)).byteLength < 16 * 1024);
+  assert.ok(new TextEncoder().encode(JSON.stringify({ type: "playlistSet", revision: 0, items, autoplay: true })).byteLength > 4096);
+  host.socket.close();
+});
+
 test("only host readiness and buffering gate playback and explicit pause clears intent", async () => {
   const { host, welcome } = await createRoom();
   const { guest } = await join(welcome.roomCode);

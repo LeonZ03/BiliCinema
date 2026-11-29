@@ -41,6 +41,7 @@ final class OfficialPlaybackAdapter implements PlaybackAdapter {
     private double position, duration, rate = 1;
     private State lastState;
     private boolean closed, failed, pageReady, rendererGone;
+    private boolean roomStartWarmup;
     private String script;
     private final Runnable tick = this::sample;
 
@@ -123,6 +124,7 @@ final class OfficialPlaybackAdapter implements PlaybackAdapter {
     @Override public void prepare(PlaybackSource value, long token) {
         if (closed) return;
         source = value; generation = token; duration = value.durationSeconds; intent.prepare();
+        roomStartWarmup = false;
         script = scriptTemplate.replace("EXPECTED_CID", Long.toString(value.media().optLong("cid")))
                 .replace("EXPECTED_EPISODE", Long.toString(value.media().optLong("episodeId")))
                 .replace("EXPECTED_DURATION", Double.toString(duration)).replace("REQUESTED_QUALITY", Integer.toString(value.quality));
@@ -155,11 +157,12 @@ final class OfficialPlaybackAdapter implements PlaybackAdapter {
                     web.setAlpha(1);
                     if (observation.quality > 0) listener.onQuality(generation, observation.quality);
                 }
-                listener.onProgress(generation, position, duration, observation.playing);
+                listener.onProgress(generation, position, duration, observation.playing && !roomStartWarmup);
                 State next = observation.ended ? State.ENDED : observation.ready ? State.READY : State.BUFFERING;
                 if (next == State.ENDED) intent.ended();
                 if ((next != State.READY || intent.canPublishReady()) && next != lastState) {
                     lastState = next; deadline = SystemClock.elapsedRealtime() + 60_000;
+                    if (next == State.READY && roomStartWarmup) command(0.0, false);
                     listener.onState(generation, next);
                 }
             } catch (PlaybackFailure error) { fail(error.reason); }
@@ -171,8 +174,13 @@ final class OfficialPlaybackAdapter implements PlaybackAdapter {
         if (closed || failed || !pageReady) return;
         String positionCommand = seek == null ? "" : "s.seek=" + Math.max(0, Math.min(duration, seek)) + ";";
         web.evaluateJavascript("(()=>{const s=window.__cinemaControl||={playing:false,rate:1,seek:null};s.playing="
-                + intent.playWhenReady() + ";s.rate=" + rate + ";" + positionCommand
-                + (clearBlock ? "s.blocked=false;" : "") + "if(!s.playing)document.querySelectorAll('video').forEach(v=>v.pause());})()", null);
+                + intent.playWhenReady() + ";s.roomWarmup=" + (roomStartWarmup && intent.foreground()) + ";s.rate=" + rate + ";" + positionCommand
+                + (clearBlock ? "s.blocked=false;" : "") + "if(!s.playing&&!s.roomWarmup)document.querySelectorAll('video').forEach(v=>v.pause());})()", null);
+    }
+    void setRoomStartWarmup(boolean enabled) {
+        if (roomStartWarmup == enabled) return;
+        roomStartWarmup = enabled;
+        command(null, false);
     }
     @Override public void requestPlayback(boolean playing) {
         intent.remote(playing);

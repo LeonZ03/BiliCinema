@@ -228,6 +228,7 @@ internal static class RoomChatOverlayScript
                 host.addEventListener(type, event => event.stopPropagation());
             }
             const setOpen = (open, focusInput) => {
+                if (open) window.__biliCinemaPlaylistUi?.close();
                 clearTimeout(ui.closeTimer);
                 ui.closeTimer = null;
                 const wasOpen = ui.host.classList.contains('bc-open');
@@ -292,7 +293,7 @@ internal static class RoomChatOverlayScript
             };
             document.addEventListener('pointermove', event => {
                 if (!event.isTrusted || !ui.inRoom || !ui.fullscreen || ui.dockedChat
-                    || event.pointerType === 'touch') return;
+                    || event.pointerType === 'touch' || window.__biliCinemaPlaylistUi?.isOpen()) return;
                 const overPanel = ui.host.classList.contains('bc-open')
                     && ui.panel.contains(event.target);
                 const overEdge = event.clientX >= innerWidth - 18
@@ -345,7 +346,7 @@ internal static class RoomChatOverlayScript
                 {signal:ui.listenerAbort.signal});
             document.addEventListener('pointerdown', event => {
                 if (ui.host.classList.contains('bc-open') && !ui.panel.contains(event.target)
-                    && !ui.edge.contains(event.target)) {
+                    && !ui.edge.contains(event.target) && !event.target.closest?.('#bc-playlist-launch')) {
                     ui.dismissClickPending = true;
                     event.preventDefault();
                     event.stopImmediatePropagation();

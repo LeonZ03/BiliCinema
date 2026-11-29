@@ -1,0 +1,194 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:vm="clr-namespace:DownKyi.ViewModels"
+             xmlns:watch="clr-namespace:DownKyi.Services.Watch"
+             xmlns:images="clr-namespace:DownKyi.CustomControl.AsyncImageLoader"
+             x:Class="DownKyi.Views.WatchPlaylistPanel"
+             x:DataType="vm:WatchWindowViewModel"
+             Foreground="{DynamicResource BrushTextPrimary}">
+    <UserControl.Styles>
+        <Style Selector="Button.playlistCompact">
+            <Setter Property="MinHeight" Value="34" />
+            <Setter Property="Padding" Value="9,4" />
+        </Style>
+        <Style Selector="ListBox.playlistChoices ListBoxItem">
+            <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+            <Setter Property="MinHeight" Value="32" />
+            <Setter Property="Padding" Value="8,5" />
+            <Setter Property="Foreground" Value="{DynamicResource BrushTextPrimary}" />
+        </Style>
+    </UserControl.Styles>
+    <Border Padding="12" BorderThickness="1" CornerRadius="8"
+            Background="{DynamicResource BrushSurfaceBase}" BorderBrush="{DynamicResource BrushBorderSubtle}">
+        <Grid RowDefinitions="Auto,*,Auto" RowSpacing="10">
+            <StackPanel Spacing="8">
+                <Grid ColumnDefinitions="*,Auto" Margin="2,0">
+                    <TextBlock Text="片单" VerticalAlignment="Center" FontSize="17" FontWeight="SemiBold"
+                               Foreground="{DynamicResource BrushTextPrimary}" />
+                    <Button Grid.Column="1" Classes="cinema icon" Width="34" Height="34" MinHeight="34" Padding="6"
+                            AutomationProperties.Name="关闭本机片单" Command="{Binding ToggleHomePlaylistCommand}"
+                            IsVisible="{Binding ShowHome}">
+                        <Path Classes="glyph" Data="{DynamicResource CinemaClose}" />
+                    </Button>
+                    <Button Grid.Column="1" Classes="cinema icon" Width="34" Height="34" MinHeight="34" Padding="6"
+                            AutomationProperties.Name="关闭片单" Command="{Binding ToggleDockedPlaylistCommand}"
+                            IsVisible="{Binding ShowRoomPlaylistControls}">
+                        <Path Classes="glyph" Data="{DynamicResource CinemaClose}" />
+                    </Button>
+                </Grid>
+                <Border IsVisible="{Binding ShowRoomPlaylistControls}" Padding="10,4" CornerRadius="7"
+                        Background="{DynamicResource BrushSurfaceSunken}">
+                    <Grid ColumnDefinitions="*,Auto">
+                        <TextBlock Text="自动连播" VerticalAlignment="Center" FontSize="13"
+                                   Foreground="{DynamicResource BrushTextPrimary}" />
+                        <ToggleSwitch Grid.Column="1" IsChecked="{Binding PlaylistAutoplay, Mode=OneWay}"
+                                      Command="{Binding TogglePlaylistAutoplayCommand}" IsEnabled="{Binding PlaylistWritable}"
+                                      Foreground="{DynamicResource BrushTextPrimary}"
+                                      MinHeight="34" OnContent="已开启" OffContent="已关闭" AutomationProperties.Name="自动连播" />
+                    </Grid>
+                </Border>
+                <TextBlock IsVisible="{Binding !CanEditPlaylist}" Text="{Binding PlaylistRoleHint}"
+                           FontSize="12" Foreground="{DynamicResource BrushTextSecondary}" />
+            </StackPanel>
+
+            <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                <StackPanel Spacing="8">
+                    <StackPanel IsVisible="{Binding PlaylistAdding}" Spacing="7">
+                        <TextBlock Text="视频链接" Foreground="{DynamicResource BrushTextPrimary}" FontSize="13" />
+                        <Grid ColumnDefinitions="*,36" ColumnSpacing="5">
+                            <TextBox x:Name="PlaylistLink" Text="{Binding PlaylistInput, Mode=TwoWay}"
+                                     PlaceholderText="B 站链接、分享文字或 BV 号" AutomationProperties.Name="片单视频链接"
+                                     MaxLength="4096" Padding="8,5,33,5">
+                                <TextBox.KeyBindings>
+                                    <KeyBinding Gesture="Enter" Command="{Binding ParsePlaylistInputCommand}" />
+                                </TextBox.KeyBindings>
+                            </TextBox>
+                            <Button Classes="cinema icon" HorizontalAlignment="Right" Click="OnClearLinkClick"
+                                    IsVisible="{Binding PlaylistInput.Length}" Width="32" Height="34" MinHeight="34"
+                                    Padding="7" AutomationProperties.Name="清空视频链接">
+                                <Path Classes="glyph" Data="{DynamicResource CinemaClose}" />
+                            </Button>
+                            <Button Grid.Column="1" Classes="cinema icon outline" Width="36" Height="36" MinHeight="36"
+                                    Padding="6" Click="OnPasteLinkClick" AutomationProperties.Name="粘贴视频链接">
+                                <Path Classes="glyph" Data="{DynamicResource CinemaPaste}" />
+                            </Button>
+                        </Grid>
+                        <StackPanel IsVisible="{Binding ShowPlaylistChoices}" Spacing="4">
+                            <TextBlock Text="选择剧集或分 P" FontSize="12" Foreground="{DynamicResource BrushTextSecondary}" />
+                            <ListBox x:Name="PlaylistChoicesList" Classes="playlistChoices" MaxHeight="132"
+                                     ItemsSource="{Binding PlaylistChoices}" SelectedItem="{Binding PlaylistPreview, Mode=TwoWay}"
+                                     Background="{DynamicResource BrushSurfaceSunken}" BorderBrush="{DynamicResource BrushBorderSubtle}"
+                                     BorderThickness="1" CornerRadius="6" ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                                     AutomationProperties.Name="选择剧集或分 P">
+                                <ListBox.ItemTemplate>
+                                    <DataTemplate x:DataType="watch:WatchPlaylistEntry">
+                                        <TextBlock Text="{Binding Title}" TextTrimming="CharacterEllipsis">
+                                            <ToolTip.Tip>
+                                                <TextBlock MaxWidth="248" TextWrapping="Wrap" Text="{Binding Title}" />
+                                            </ToolTip.Tip>
+                                        </TextBlock>
+                                    </DataTemplate>
+                                </ListBox.ItemTemplate>
+                            </ListBox>
+                        </StackPanel>
+                        <Grid IsVisible="{Binding HasPlaylistPreview}" ColumnDefinitions="60,*" ColumnSpacing="8">
+                            <Border Height="35" CornerRadius="4" ClipToBounds="True" Background="{DynamicResource BrushSurfaceSunken}">
+                                <Image images:ImageLoader.Source="{Binding PlaylistPreview.Cover}" Stretch="UniformToFill" />
+                            </Border>
+                            <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                                <TextBlock Text="{Binding PlaylistPreview.Title}" TextTrimming="CharacterEllipsis" />
+                                <TextBlock Text="{Binding PlaylistPreview.DurationLabel}" FontSize="12"
+                                           Foreground="{DynamicResource BrushTextSecondary}" />
+                            </StackPanel>
+                        </Grid>
+                        <StackPanel Orientation="Horizontal" Spacing="5">
+                            <Button Classes="cinema primary playlistCompact" Content="解析"
+                                    Command="{Binding ParsePlaylistInputCommand}" IsVisible="{Binding !HasPlaylistPreview}" />
+                            <Button Classes="cinema primary playlistCompact" Content="加入片单"
+                                    Command="{Binding AddPlaylistPreviewCommand}" IsVisible="{Binding HasPlaylistPreview}"
+                                    IsEnabled="{Binding PlaylistWritable}" />
+                            <Button Classes="cinema playlistCompact" Content="取消" Command="{Binding CancelPlaylistAddCommand}" />
+                        </StackPanel>
+                    </StackPanel>
+                    <TextBlock Text="{Binding PlaylistNotice}" IsVisible="{Binding PlaylistNotice.Length}" FontSize="12"
+                               Foreground="{DynamicResource BrushTextSecondary}" TextWrapping="Wrap" />
+                    <StackPanel IsVisible="{Binding HasPlaylistCurrent}" Spacing="5">
+                        <TextBlock Text="当前播放" FontSize="12" Foreground="{DynamicResource BrushTextSecondary}" />
+                        <Border Padding="7" CornerRadius="7" Background="{DynamicResource BrushPrimaryTranslucent3}">
+                            <Grid ColumnDefinitions="60,*" ColumnSpacing="8">
+                                <Border Height="35" CornerRadius="4" ClipToBounds="True" Background="{DynamicResource BrushSurfaceSunken}">
+                                    <Image images:ImageLoader.Source="{Binding PlaylistCurrent.Cover}" Stretch="UniformToFill" />
+                                </Border>
+                                <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
+                                    <TextBlock Text="{Binding PlaylistCurrent.Title}" FontWeight="SemiBold"
+                                               TextTrimming="CharacterEllipsis" Foreground="{DynamicResource BrushTextPrimary}" />
+                                    <StackPanel Orientation="Horizontal" Spacing="7">
+                                        <TextBlock Text="{Binding PlaylistCurrentState}" FontSize="12"
+                                                   Foreground="{DynamicResource BrushTextSecondary}" />
+                                        <TextBlock Text="{Binding PlaylistCurrent.DurationLabel}" FontSize="12"
+                                                   Foreground="{DynamicResource BrushTextSecondary}" />
+                                    </StackPanel>
+                                </StackPanel>
+                            </Grid>
+                        </Border>
+                    </StackPanel>
+                    <StackPanel Orientation="Horizontal" Spacing="6" IsVisible="{Binding CanRecoverPlaylist}">
+                        <Button Classes="cinema outline playlistCompact" Content="重试" Command="{Binding RetryPlaylistItemCommand}" />
+                        <Button Classes="cinema playlistCompact" Content="跳过" Command="{Binding SkipPlaylistItemCommand}"
+                                IsVisible="{Binding CanSkipPlaylistItem}" />
+                    </StackPanel>
+                    <Grid ColumnDefinitions="*,Auto" Margin="1,4,1,0">
+                        <TextBlock Text="{Binding PlaylistGroupTitle}" FontSize="12" Foreground="{DynamicResource BrushTextSecondary}" />
+                        <TextBlock Grid.Column="1" Text="{Binding PlaylistCountText}" FontSize="12"
+                                   Foreground="{DynamicResource BrushTextSecondary}" />
+                    </Grid>
+                    <TextBlock IsVisible="{Binding PlaylistEmpty}" Text="{Binding PlaylistEmptyText}" FontSize="13"
+                               Foreground="{DynamicResource BrushTextSecondary}" Margin="1,5" />
+                    <ItemsControl ItemsSource="{Binding PlaylistRows}">
+                        <ItemsControl.ItemTemplate>
+                            <DataTemplate x:DataType="vm:WatchPlaylistRow">
+                                <Border BorderBrush="{DynamicResource BrushBorderSubtle}" BorderThickness="0,0,0,1"
+                                        Padding="5,6">
+                                    <Grid ColumnDefinitions="60,*,Auto" ColumnSpacing="8">
+                                        <Border Height="35" CornerRadius="4" VerticalAlignment="Center" ClipToBounds="True"
+                                                Background="{DynamicResource BrushSurfaceSunken}">
+                                            <Image images:ImageLoader.Source="{Binding Entry.Cover}" Stretch="UniformToFill" />
+                                        </Border>
+                                        <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
+                                            <TextBlock Text="{Binding Entry.Title}" TextTrimming="CharacterEllipsis"
+                                                       ToolTip.Tip="{Binding Entry.Title}" Foreground="{DynamicResource BrushTextPrimary}" />
+                                            <StackPanel Orientation="Horizontal" Spacing="7">
+                                                <TextBlock Text="{Binding NextLabel}" IsVisible="{Binding IsNext}" FontSize="12"
+                                                           Foreground="{DynamicResource BrushPrimary}" />
+                                                <TextBlock Text="{Binding Entry.DurationLabel}" FontSize="12"
+                                                           Foreground="{DynamicResource BrushTextSecondary}" />
+                                            </StackPanel>
+                                        </StackPanel>
+                                        <Button Grid.Column="2" Classes="cinema icon" Width="32" Height="34" MinHeight="34"
+                                                Padding="5" IsVisible="{Binding CanEdit}" Click="OnItemOptionsClick"
+                                                AutomationProperties.Name="片单条目操作">
+                                            <Path Classes="glyph" Data="{DynamicResource CinemaMore}" />
+                                        </Button>
+                                    </Grid>
+                                </Border>
+                            </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+                </StackPanel>
+            </ScrollViewer>
+
+            <StackPanel Grid.Row="2" Spacing="7" IsVisible="{Binding CanEditPlaylist}">
+                <Button Classes="cinema outline playlistCompact" HorizontalAlignment="Stretch" Content="＋ 添加视频"
+                        Command="{Binding StartPlaylistAddCommand}" IsVisible="{Binding !PlaylistAdding}"
+                        IsEnabled="{Binding PlaylistWritable}" />
+                <Grid ColumnDefinitions="*,*" ColumnSpacing="8" IsVisible="{Binding ShowHome}">
+                    <Button Classes="cinema primary playlistCompact" HorizontalAlignment="Stretch" Content="播放片单"
+                            IsEnabled="{Binding CanStartDraftPlaylist}" Command="{Binding PlayDraftPlaylistCommand}" />
+                    <Button Grid.Column="1" Classes="cinema outline playlistCompact" HorizontalAlignment="Stretch"
+                            Content="{Binding CreatePlaylistRoomLabel}" IsEnabled="{Binding CanCreatePlaylistRoom}"
+                            Command="{Binding CreateRoomWithPlaylistCommand}" />
+                </Grid>
+            </StackPanel>
+        </Grid>
+    </Border>
+</UserControl>

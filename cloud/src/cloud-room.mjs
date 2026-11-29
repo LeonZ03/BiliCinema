@@ -1,4 +1,5 @@
 const MAX_MESSAGE_BYTES = 4096;
+const MAX_PLAYLIST_MESSAGE_BYTES = 16 * 1024;
 const MAX_MEMBERS = 5;
 const HOST_RECONNECT_MS = 2 * 60 * 1000;
 const GUEST_RECONNECT_MS = 5 * 60 * 1000;
@@ -24,17 +25,21 @@ function protocolError(code) {
 function parseMessage(message) {
   if (typeof message !== "string") throw protocolError("text_required");
   const text = message;
-  if (new TextEncoder().encode(text).byteLength > MAX_MESSAGE_BYTES) throw protocolError("message_too_large");
   let value;
   try { value = JSON.parse(text); } catch { throw protocolError("invalid_json"); }
   if (!value || typeof value !== "object" || Array.isArray(value) || typeof value.type !== "string") {
     throw protocolError("invalid_message");
   }
+  const maxBytes = value.type === "playlistSet" ? MAX_PLAYLIST_MESSAGE_BYTES : MAX_MESSAGE_BYTES;
+  if (new TextEncoder().encode(text).byteLength > maxBytes) throw protocolError("message_too_large");
   const fields = {
     create: [], join: ["roomCode", "clientId"], select: ["media"],
     play: [], pause: [], seek: ["positionSeconds"], rate: ["rate"],
     sync: ["media", "positionSeconds", "rate", "playing"],
-    ready: ["ready"], buffering: ["buffering"], ping: ["clientTimeUnixMs", "nonce"],
+    ready: ["ready", "mediaRevision"], buffering: ["buffering", "mediaRevision"],
+    playlistSet: ["revision", "items", "autoplay", "start"],
+    playlistPlay: ["revision", "mediaRevision", "index"], playlistEnded: ["mediaRevision"],
+    ping: ["clientTimeUnixMs", "nonce"],
     chat: ["nickname", "text"], leave: [], close: [],
   }[value.type];
   if (!fields) throw protocolError("unknown_type");
@@ -51,6 +56,11 @@ function stringField(value, min, max, code = "invalid_string") {
 
 function positiveInteger(value, code = "invalid_number") {
   if (!Number.isSafeInteger(value) || value <= 0) throw protocolError(code);
+  return value;
+}
+
+function nonNegativeInteger(value, code = "invalid_number") {
+  if (!Number.isSafeInteger(value) || value < 0) throw protocolError(code);
   return value;
 }
 
@@ -78,6 +88,72 @@ function sameMedia(left, right) {
   return json(left) === json(right);
 }
 
+function mediaKey(media) {
+  if (media.episodeId !== undefined) return `episodeId:${media.episodeId}`;
+  if (media.cid !== undefined) return `cid:${media.cid}`;
+  if (media.bvid !== undefined) return `bvid:${media.bvid}`;
+  if (media.aid !== undefined) return `aid:${media.aid}`;
+  return null;
+}
+
+function mediaMatches(left, right) {
+  for (const field of ["episodeId", "cid", "bvid", "aid"]) {
+    if (left[field] !== undefined && right[field] !== undefined) return left[field] === right[field];
+  }
+  return false;
+}
+
+function playlistItem(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)
+    || Object.keys(value).some((key) => !["media", "title", "durationSeconds", "cover"].includes(key))) {
+    throw protocolError("playlist_invalid");
+  }
+  let media;
+  try { media = mediaIdentity(value.media); } catch { throw protocolError("playlist_invalid"); }
+  let title;
+  try { title = stringField(value.title, 1, 80, "playlist_invalid"); } catch { throw protocolError("playlist_invalid"); }
+  const item = { media, title };
+  if (value.durationSeconds !== undefined) {
+    if (typeof value.durationSeconds !== "number" || !Number.isFinite(value.durationSeconds) || value.durationSeconds <= 0 || value.durationSeconds > 86400) {
+      throw protocolError("playlist_invalid");
+    }
+    item.durationSeconds = value.durationSeconds;
+  }
+  if (value.cover !== undefined) {
+    const cover = value.cover;
+    if (typeof cover !== "string" || cover.length > 192 || !/^[\x21-\x7e]+$/u.test(cover)) throw protocolError("playlist_invalid");
+    let url;
+    try { url = new URL(cover); } catch { throw protocolError("playlist_invalid"); }
+    const host = url.hostname.toLowerCase();
+    const allowedHost = [".hdslb.com", ".biliimg.com"].some((suffix) => host.endsWith(suffix) && host.length > suffix.length);
+    if (url.protocol !== "https:" || !allowedHost || url.username || url.password || url.port || url.search || url.hash
+      || !/^https:\/\/[A-Za-z0-9.-]+(?:\/[A-Za-z0-9._~!$&'()*+,;=:@%/-]*)?$/u.test(cover)) {
+      throw protocolError("playlist_invalid");
+    }
+    item.cover = cover;
+  }
+  return item;
+}
+
+function normalizePlaylistItems(value) {
+  if (!Array.isArray(value) || value.length > 20) throw protocolError("playlist_invalid");
+  const items = value.map(playlistItem);
+  const keys = new Set();
+  for (const item of items) {
+    const key = mediaKey(item.media);
+    if (keys.has(key)) throw protocolError("playlist_duplicate");
+    keys.add(key);
+  }
+  return items;
+}
+
+function ensurePlaylist(state) {
+  state.mediaRevision ??= 0;
+  state.playlist ??= { revision: 0, autoplay: true, items: [], current: null, finished: false };
+  state.playlistReadyRevisionRequired ??= false;
+  return state.playlist;
+}
+
 function normalizeChatText(value) {
   if (typeof value !== "string") throw protocolError("invalid_string");
   const text = value.replaceAll("\r\n", "\n");
@@ -94,6 +170,9 @@ function defaultState(roomCode) {
     lastActivity: now(),
     version: 1,
     syncRevision: 0,
+    mediaRevision: 0,
+    playlist: { revision: 0, autoplay: true, items: [], current: null, finished: false },
+    playlistReadyRevisionRequired: false,
     media: null,
     positionSeconds: 0,
     rate: 1,
@@ -119,7 +198,8 @@ function settle(state, timestamp = now()) {
 }
 
 function canRun(state) {
-  return Boolean(state.media) && state.members.some((m) => m.role === "host" && m.online && m.ready && !m.buffering);
+  return Boolean(state.media) && state.members.some((m) => m.role === "host" && m.online && m.ready && !m.buffering
+    && (!state.playlistReadyRevisionRequired || m.readyMediaRevision === state.mediaRevision));
 }
 
 function startIfReady(state, timestamp = now()) {
@@ -199,14 +279,17 @@ export class CloudRoom {
   }
 
   async webSocketMessage(socket, message) {
+    let requestType;
     try {
       const command = parseMessage(message);
+      requestType = command.type;
       const attachment = socket.deserializeAttachment() || { clientId: null, memberId: null };
       if (now() - (attachment.windowAt || 0) > 10000) { attachment.windowAt = now(); attachment.messages = 0; }
       attachment.messages = (attachment.messages || 0) + 1;
       if (attachment.messages > 60) throw protocolError("rate_limited");
       socket.serializeAttachment(attachment);
       const state = this.getState() || defaultState(attachment.roomCode);
+      ensurePlaylist(state);
       if (command.type === "create") {
         if (!attachment.createAllowed || attachment.memberId) throw protocolError("join_or_create_required");
         if (state.members.length) throw protocolError("room_exists");
@@ -275,18 +358,34 @@ export class CloudRoom {
       switch (command.type) {
         case "select":
           if (!isHost) throw protocolError("host_only");
-          state.media = mediaIdentity(command.media);
+          {
+            const selectedMedia = mediaIdentity(command.media);
+            const playlist = ensurePlaylist(state);
+            const matchedIndex = playlist.items.findIndex((item) => mediaMatches(item.media, selectedMedia));
+            const keepsCurrent = playlist.current && mediaMatches(playlist.current.media, selectedMedia);
+            const previousMedia = state.media;
+            state.media = selectedMedia;
+            if (!previousMedia || !sameMedia(previousMedia, selectedMedia)) state.mediaRevision++;
+            if (matchedIndex >= 0 || playlist.current && !keepsCurrent || playlist.finished) {
+              if (matchedIndex >= 0) playlist.current = playlist.items.splice(matchedIndex, 1)[0];
+              else if (!keepsCurrent) playlist.current = null;
+              playlist.finished = false;
+              playlist.revision++;
+            }
+          }
           state.positionSeconds = 0;
           state.anchorAt = now();
           state.playing = false;
           state.startRequested = false;
-          state.members.forEach((candidate) => { candidate.ready = false; candidate.buffering = false; });
+          state.members.forEach((candidate) => { candidate.ready = false; candidate.buffering = false; candidate.readyMediaRevision = null; });
+          state.playlistReadyRevisionRequired = false;
           break;
         case "play":
           if (!isHost) throw protocolError("host_only");
           if (!state.media) throw protocolError("media_required");
           settle(state);
           state.startRequested = true;
+          ensurePlaylist(state).finished = false;
           startIfReady(state);
           break;
         case "pause":
@@ -307,6 +406,7 @@ export class CloudRoom {
           break;
         case "sync":
           if (!isHost || !state.media) throw protocolError(isHost ? "media_required" : "host_only");
+          if (state.playlistReadyRevisionRequired && state.startRequested) throw protocolError("media_changed");
           if (!sameMedia(state.media, mediaIdentity(command.media))) throw protocolError("media_changed");
           if (typeof command.playing !== "boolean") throw protocolError("invalid_boolean");
           state.positionSeconds = boundedNumber(command.positionSeconds, 0, 86400);
@@ -315,13 +415,91 @@ export class CloudRoom {
           state.startRequested = command.playing;
           state.anchorAt = now();
           state.syncRevision++;
+          if (command.playing) ensurePlaylist(state).finished = false;
           startIfReady(state);
           break;
+        case "playlistSet": {
+          if (!isHost) throw protocolError("host_only");
+          const playlist = ensurePlaylist(state);
+          if (nonNegativeInteger(command.revision, "playlist_invalid") !== playlist.revision) throw protocolError("playlist_conflict");
+          const items = normalizePlaylistItems(command.items);
+          if (typeof command.autoplay !== "boolean" || (command.start !== undefined && typeof command.start !== "boolean")) throw protocolError("playlist_invalid");
+          const start = command.start === true;
+          if (start && !items.length) throw protocolError("playlist_invalid");
+          if (!start && state.media && items.some((item) => mediaMatches(item.media, state.media))) throw protocolError("playlist_duplicate");
+          playlist.items = items;
+          playlist.autoplay = command.autoplay;
+          if (start) playlist.finished = false;
+          playlist.revision++;
+          if (start) {
+            const current = playlist.items.shift();
+            playlist.current = current;
+            state.media = { ...current.media };
+            state.mediaRevision++;
+            state.positionSeconds = 0;
+            state.anchorAt = now();
+            state.playing = false;
+            state.startRequested = true;
+            state.playlistReadyRevisionRequired = true;
+            state.members.forEach((candidate) => { candidate.ready = false; candidate.buffering = false; candidate.readyMediaRevision = null; });
+          }
+          break;
+        }
+        case "playlistPlay": {
+          if (!isHost) throw protocolError("host_only");
+          const playlist = ensurePlaylist(state);
+          if (nonNegativeInteger(command.revision, "playlist_invalid") !== playlist.revision) throw protocolError("playlist_conflict");
+          if (nonNegativeInteger(command.mediaRevision, "media_changed") !== state.mediaRevision) throw protocolError("media_changed");
+          if (!Number.isSafeInteger(command.index) || command.index < 0 || command.index >= playlist.items.length) throw protocolError("playlist_invalid");
+          const [current] = playlist.items.splice(command.index, 1);
+          playlist.current = current;
+          playlist.finished = false;
+          playlist.revision++;
+          state.media = { ...current.media };
+          state.mediaRevision++;
+          state.positionSeconds = 0;
+          state.anchorAt = now();
+          state.playing = false;
+          state.startRequested = true;
+          state.playlistReadyRevisionRequired = true;
+          state.members.forEach((candidate) => { candidate.ready = false; candidate.buffering = false; candidate.readyMediaRevision = null; });
+          break;
+        }
+        case "playlistEnded": {
+          if (!isHost) throw protocolError("host_only");
+          const playlist = ensurePlaylist(state);
+          if (nonNegativeInteger(command.mediaRevision, "media_changed") !== state.mediaRevision) throw protocolError("media_changed");
+          if (!state.media || !playlist.revision) throw protocolError("media_required");
+          if (playlist.finished) return;
+          settle(state);
+          state.playing = false;
+          state.startRequested = false;
+          if (playlist.autoplay && playlist.items.length) {
+            playlist.current = playlist.items.shift();
+            playlist.revision++;
+            state.media = { ...playlist.current.media };
+            state.mediaRevision++;
+            state.positionSeconds = 0;
+            state.anchorAt = now();
+            state.playlistReadyRevisionRequired = true;
+            state.members.forEach((candidate) => { candidate.ready = false; candidate.buffering = false; candidate.readyMediaRevision = null; });
+            state.startRequested = true;
+          } else {
+            playlist.finished = true;
+            playlist.revision++;
+          }
+          break;
+        }
         case "ready":
           if (!state.media) throw protocolError("media_required");
           if (typeof command.ready !== "boolean") throw protocolError("invalid_boolean");
+          if (command.mediaRevision !== undefined && nonNegativeInteger(command.mediaRevision, "media_changed") !== state.mediaRevision) throw protocolError("media_changed");
           member.ready = command.ready;
+          member.readyMediaRevision = command.mediaRevision;
           if (isHost) {
+            if (state.playlistReadyRevisionRequired && member.ready && command.mediaRevision === state.mediaRevision) {
+              state.playlistReadyRevisionRequired = false;
+            }
             if (!member.ready && state.playing) { settle(state); state.playing = false; state.startRequested = true; }
             startIfReady(state);
           }
@@ -329,6 +507,7 @@ export class CloudRoom {
         case "buffering":
           if (!state.media) throw protocolError("media_required");
           if (typeof command.buffering !== "boolean") throw protocolError("invalid_boolean");
+          if (command.mediaRevision !== undefined && nonNegativeInteger(command.mediaRevision, "media_changed") !== state.mediaRevision) throw protocolError("media_changed");
           member.buffering = command.buffering;
           if (isHost) {
             if (member.buffering && state.playing) { settle(state); state.playing = false; state.startRequested = true; }
@@ -361,13 +540,17 @@ export class CloudRoom {
       }
       state.version++;
       await this.save(state);
-      if (isHost && ["select", "play", "pause", "seek", "rate"].includes(command.type)) {
+      if (isHost && ["select", "play", "pause", "seek", "rate", "playlistPlay", "playlistSet"].includes(command.type)) {
         this.broadcastEvent(state, { type: "hostAction", action: command.type, positionSeconds: command.positionSeconds, rate: command.rate }, true);
       }
       this.broadcast(state);
     } catch (error) {
       if (!error?.code) throw error;
-      try { socket.send(json({ type: "error", code: error.code })); } catch { socket.close(1011, "connection failed"); }
+      if (!requestType && typeof message === "string") {
+        try { requestType = JSON.parse(message)?.type; } catch { /* malformed input has no request type */ }
+      }
+      const requestContext = ["playlistSet", "playlistPlay", "playlistEnded"].includes(requestType) ? { requestType } : {};
+      try { socket.send(json({ type: "error", code: error.code, ...requestContext })); } catch { socket.close(1011, "connection failed"); }
     }
   }
 
@@ -417,7 +600,8 @@ export class CloudRoom {
   }
 
   snapshot(state) {
-    return { version: state.version, syncRevision: state.syncRevision, media: state.media, positionSeconds: currentPosition(state), playing: state.playing, rate: state.rate, serverTimeUnixMs: now(), waitingForReady: state.startRequested && !state.playing, memberCount: state.members.filter((member) => member.online).length, capacity: MAX_MEMBERS, host: memberView(state.members.find((member) => member.role === "host") || { memberId: "", online: false, ready: false, buffering: false }), guests: state.members.filter((member) => member.role === "guest").map(memberView) };
+    const playlist = ensurePlaylist(state);
+    return { version: state.version, syncRevision: state.syncRevision, mediaRevision: state.mediaRevision, playlist: { revision: playlist.revision, autoplay: playlist.autoplay, items: playlist.items, current: playlist.current, finished: playlist.finished }, media: state.media, positionSeconds: currentPosition(state), playing: state.playing, rate: state.rate, serverTimeUnixMs: now(), waitingForReady: state.startRequested && !state.playing, memberCount: state.members.filter((member) => member.online).length, capacity: MAX_MEMBERS, host: memberView(state.members.find((member) => member.role === "host") || { memberId: "", online: false, ready: false, buffering: false }), guests: state.members.filter((member) => member.role === "guest").map(memberView) };
   }
 
   broadcast(state) { this.broadcastEvent(state, { type: "snapshot", snapshot: this.snapshot(state) }); }

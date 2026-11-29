@@ -57,7 +57,18 @@
             });
         }
         if (v.playbackRate !== s.rate) v.playbackRate = s.rate;
-        if (s.playing && !s.qualityPending && v.paused && !v.ended && !s.playPending && !s.blocked) {
+        // A queued official video can need local play before metadata is ready. Stay muted and paused
+        // once buffered until the room sends the real playback command.
+        const warming = s.roomWarmup && !s.playing;
+        if (warming) {
+            if (v.__cinemaWarmupMute === undefined) v.__cinemaWarmupMute = v.muted;
+            v.muted = true;
+        } else if (v.__cinemaWarmupMute !== undefined) {
+            v.muted = v.__cinemaWarmupMute;
+            delete v.__cinemaWarmupMute;
+        }
+        const shouldPlay = s.playing || warming && (!full || v.readyState < 3);
+        if (shouldPlay && !s.qualityPending && v.paused && !v.ended && !s.playPending && !s.blocked) {
             s.playPending = true;
             v.play().then(() => { s.playPending = false; }, error => {
                 s.playPending = false;
@@ -65,7 +76,7 @@
                 if (error.name === 'NotAllowedError') s.blocked = true;
                 else if (error.name !== 'AbortError') s.playError = true;
             });
-        } else if (!s.playing && !v.paused) v.pause();
+        } else if (!shouldPlay && !v.paused) v.pause();
     }
     return JSON.stringify({cid: Number(m.cid) || 0, episodeId: Number(m.episodeId) || 0,
         aid: Number(m.aid) || 0, bvid: typeof m.bvid === 'string' ? m.bvid : '',

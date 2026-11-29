@@ -58,13 +58,26 @@ public final class MainActivity extends Activity implements RoomClient.Listener,
         @Override public void onServiceDisconnected(ComponentName name) {
             rooms = null; roomService = null;
             connected = false; connecting = false;
-            if (!destroyed) status("房间后台连接已停止，请重新加入");
+            if (!destroyed && creatingFromSoloPlaylist) failPlaylistHandoff("房间后台连接已停止");
+            else if (!destroyed) status("房间后台连接已停止，请重新加入");
         }
     };
     private PlaybackAdapter playback;
     private UpdateManager updates;
     private Future<?> pendingWork;
     private JSONObject snapshot, pendingRoomMedia;
+    private RoomPlaylist playlist = RoomPlaylist.empty();
+    private boolean roomPlaylistSupported;
+    private boolean soloPlaylistActive, creatingFromSoloPlaylist, provisionalRoomReceived;
+    private PlaylistRoomHandoff.Playback parkedSoloPlayback;
+    private PlaylistRoomHandoff playlistHandoff;
+    private JSONObject playlistWelcome;
+    private RoomConnectionProgress playlistConnectionProgress;
+    private final Runnable playlistHandoffDeadline = () -> failPlaylistHandoff("等待云端同步片单超时");
+    private final java.util.List<RoomPlaylist.Item> draftPlaylist = new java.util.ArrayList<>();
+    private RoomPlaylist.Item previewPlaylistItem;
+    private RoomPlaylist.Item stagedPlaylistItem;
+    private long mediaRevision;
     private java.util.List<BilibiliMediaResolver.Resolved.CatalogItem> mediaCatalog = java.util.Collections.emptyList();
     private PlaybackFailure failure;
     private String room = "", role = "", memberId = "", title = "尚未选择影片", pendingInput = "", notice = "";
@@ -96,6 +109,10 @@ public final class MainActivity extends Activity implements RoomClient.Listener,
         loggedIn = preferences().getBoolean("loggedIn", false);
         preferredQuality = Math.max(0, preferences().getInt("playbackQuality", 0));
         danmakuEnabled = preferences().getBoolean("danmakuEnabled", true);
+        try {
+            JSONArray savedQueue = new JSONArray(preferences().getString("playlistDraft", "[]"));
+            for (int i = 0; i < savedQueue.length() && i < RoomPlaylist.MAX_ITEMS; i++) draftPlaylist.add(RoomPlaylist.parseItem(savedQueue.getJSONObject(i)));
+        } catch (Exception ignored) { notice = "本机片单草稿无法读取，原有草稿已保留"; }
         ui = new CinemaUi(this, this);
         setContentView(ui.root());
         createPlayback();
@@ -134,7 +151,7 @@ public final class MainActivity extends Activity implements RoomClient.Listener,
     private SharedPreferences preferences() { return getPreferences(MODE_PRIVATE); }
     private boolean inRoom() { return !room.isEmpty(); }
     private boolean host() { return inRoom() && "host".equals(role); }
-    private boolean canControl() { return !inRoom() || (host() && connected); }
+    private boolean canControl() { return playlistHandoff == null && (!inRoom() || (host() && connected)); }
 
     private void createPlayback() { createPlayback(false); }
     private void createPlayback(boolean official) {
@@ -154,15 +171,23 @@ public final class MainActivity extends Activity implements RoomClient.Listener,
         if (previous != null) previous.close();
     }
     @Override public void createRoom(String input) {
-        if (inRoom() || connectionUnresolved()) { status("请先完成或取消当前连接"); return; }
+        createRoom(input, false);
+    }
+    private void createRoom(String input, boolean startDraft) {
+        if (inRoom() || connecting || connectionUnresolved()) { status("请先完成或取消当前连接"); return; }
         pendingInput = input == null ? "" : input.trim();
-        pendingRoomMedia = pendingInput.isEmpty() ? media.selected() : null;
+        JSONObject selected = media.selected();
+        creatingFromSoloPlaylist = pendingInput.isEmpty() && soloPlaylistActive && playlist.current != null
+                && (parkedSoloPlayback != null || MediaIdentity.key(playlist.current.media).equals(media.key()));
+        provisionalRoomReceived = false;
+        pendingPlaylistStart = startDraft && !creatingFromSoloPlaylist;
+        pendingRoomMedia = pendingInput.isEmpty() && !pendingPlaylistStart && !creatingFromSoloPlaylist ? selected : null;
         hostRestorePending = pendingRoomMedia != null;
         pendingRoomPosition = position; pendingRoomRate = currentRate; pendingRoomPlaying = soloIntent;
         connect("", "", RoomConnectionProgress.Operation.CREATE);
     }
     @Override public void joinRoom(String input) {
-        if (inRoom() || connectionUnresolved()) { status("请先完成或取消当前连接"); return; }
+        if (inRoom() || connecting || connectionUnresolved()) { status("请先完成或取消当前连接"); return; }
         String value = RoomInvitation.code(input);
         try {
             if (value == null) { status("请输入完整邀请链接或22位房间码"); return; }
@@ -172,17 +197,18 @@ public final class MainActivity extends Activity implements RoomClient.Listener,
         } catch (RuntimeException error) { status("邀请链接无法识别，请重新复制"); }
     }
     @Override public void restoreRoom() {
-        if (inRoom() || connectionUnresolved()) { status("请先完成或取消当前连接"); return; }
+        if (inRoom() || connecting || connectionUnresolved()) { status("请先完成或取消当前连接"); return; }
         String code = preferences().getString("room", ""), credential = preferences().getString("client", "");
         if (code.isEmpty() || credential.isEmpty()) { status("没有可恢复的房间"); return; }
         pendingInput = ""; pendingRoomMedia = null;
         connect(code, credential, RoomConnectionProgress.Operation.RESTORE);
     }
     private boolean connectionUnresolved() {
-        return rooms != null && rooms.progress() != null && rooms.progress().needsResolution();
+        return playlistHandoff != null || rooms != null && rooms.progress() != null && rooms.progress().needsResolution();
     }
     private void connect(String code, String credential, RoomConnectionProgress.Operation operation) {
         roomEpoch++; version = -1; syncRevision = -1; connected = false; connecting = true;
+        roomPlaylistSupported = false; mediaRevision = 0;
         publishedReady = null; publishedBuffering = null;
         notice = "正在连接云端房间…";
         if (android.os.Build.VERSION.SDK_INT >= 33 && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)
@@ -199,6 +225,7 @@ public final class MainActivity extends Activity implements RoomClient.Listener,
     private void startRoomConnection(String code, String credential, RoomConnectionProgress.Operation operation) {
         if (roomService == null || !roomService.connect(code, credential, operation)) {
             connecting = false; connected = false;
+            resetPlaylistHandoff(); pendingPlaylistStart = false;
             status("房间后台连接无法启动，请重试");
         }
     }
@@ -219,13 +246,21 @@ public final class MainActivity extends Activity implements RoomClient.Listener,
     }
     @Override public void cancelRoomConnection() {
         boolean established = !memberId.isEmpty();
+        boolean resumeSoloQueue = playlistHandoff != null && media.state() == MediaSession.State.ENDED;
+        boolean forgetProvisionalRoom = creatingFromSoloPlaylist && provisionalRoomReceived;
+        resetPlaylistHandoff();
         pendingRoomConnect = null;
-        if (roomService != null) roomService.stopRoom(true);
+        if (roomService != null) {
+            if (forgetProvisionalRoom) roomService.forgetSavedRoom();
+            roomService.stopRoom(true);
+        }
         if (established) { clearRoom("已取消连接，可在本机继续观看", false); return; }
         roomEpoch++; room = ""; role = ""; memberId = ""; connected = false; connecting = false;
         snapshot = null; version = -1; syncRevision = -1;
         pendingInput = ""; pendingRoomMedia = null; hostRestorePending = false;
+        pendingPlaylistStart=false;
         publishedReady = null; publishedBuffering = null; notice = "已取消房间连接";
+        if (resumeSoloQueue) handleSoloQueueEnded();
         render();
     }
 
@@ -247,6 +282,9 @@ public final class MainActivity extends Activity implements RoomClient.Listener,
                         if (host() && connected) sendMediaSelection(resolved.media);
                         else status("房间已变化，请重新选片");
                     } else {
+                        if (parkedSoloPlayback != null) {
+                            parkedSoloPlayback = null; soloPlaylistActive = false; playlist = RoomPlaylist.empty();
+                        }
                         soloIntent = true; position = 0;
                         openResolved(resolved);
                     }
@@ -272,18 +310,16 @@ public final class MainActivity extends Activity implements RoomClient.Listener,
         pendingWork = mediaWork.submit(() -> {
             try {
                 BilibiliMediaResolver.Resolved resolved = resolver.input(input, cookie);
+                if(resolved.catalog.size()>1 && !hasExplicitPart(input)) {
+                    main.post(()->{if(!destroyed&&media.currentSelectionRequest(request)&&epoch==roomEpoch)ui.showPreviewCatalog(resolved.catalog);}); return;
+                }
+                RoomPlaylist.Item queueItem = queueItem(resolved);
                 main.post(() -> {
-                    if (!destroyed && media.currentSelectionRequest(request) && epoch == roomEpoch) ui.showMediaPreview(input, resolved.title, resolved.duration, null);
+                    if (!destroyed && media.currentSelectionRequest(request) && epoch == roomEpoch) { previewPlaylistItem = queueItem; ui.showMediaPreview(input, resolved.title, resolved.duration, null); }
                 });
-                if (resolved.cover.isEmpty()) return;
-                byte[] bytes = resolver.cover(resolved);
-                android.graphics.BitmapFactory.Options bounds = new android.graphics.BitmapFactory.Options(); bounds.inJustDecodeBounds = true;
-                android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.length, bounds);
-                android.graphics.BitmapFactory.Options options = new android.graphics.BitmapFactory.Options(); options.inSampleSize = 1;
-                while (bounds.outWidth / options.inSampleSize > 320 || bounds.outHeight / options.inSampleSize > 320) options.inSampleSize *= 2;
-                android.graphics.Bitmap image = android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.length, options);
+                android.graphics.Bitmap image = PlaylistCoverLoader.decode(resolver.cover(resolved));
                 main.post(() -> {
-                    if (!destroyed && media.currentSelectionRequest(request) && epoch == roomEpoch) ui.showMediaPreview(input, resolved.title, resolved.duration, image);
+                    if (!destroyed && media.currentSelectionRequest(request) && epoch == roomEpoch) { previewPlaylistItem = queueItem.withThumbnail(image); ui.showMediaPreview(input, resolved.title, resolved.duration, image); }
                 });
             } catch (Exception error) {
                 if (error instanceof CancellationException || Thread.currentThread().isInterrupted()) return;
@@ -297,7 +333,139 @@ public final class MainActivity extends Activity implements RoomClient.Listener,
             if (!rooms.send(new JSONObject().put("type", "select").put("media", identity))) status("影片尚未选择，请连接房间后重试");
         } catch (Exception error) { status("影片选择未发送，请重试"); }
     }
+    private static RoomPlaylist.Item queueItem(BilibiliMediaResolver.Resolved resolved) {
+        String cover = RoomPlaylist.validCover(resolved.cover) ? resolved.cover : "";
+        String title=resolved.title == null ? "" : resolved.title.trim();
+        if (title.length()>80) { title=title.substring(0,80); if (!title.isEmpty() && Character.isHighSurrogate(title.charAt(title.length()-1))) title=title.substring(0,title.length()-1); }
+        if (title.isEmpty()) title="B站影片";
+        double duration=Double.isFinite(resolved.duration) ? Math.max(0,Math.min(86400,resolved.duration)) : 0;
+        return new RoomPlaylist.Item(resolved.media, title, duration, cover);
+    }
+    private static boolean hasExplicitPart(String input) { return java.util.regex.Pattern.compile("(?i)(?:/ep\\d+(?:$|[/?#])|[?&]p=\\d+)").matcher(input).find(); }
+    @Override public void addPreviewToPlaylist() {
+        if (previewPlaylistItem == null) { status("请先解析一条影片"); return; }
+        addDraftItem(previewPlaylistItem);
+    }
+    @Override public void addDraftVideo(String input) {
+        previewPlaylistVideo(input);
+    }
+    @Override public void previewPlaylistVideo(String input) {
+        String value = input == null ? "" : input.trim();
+        if (value.isEmpty()) { status("请粘贴 B 站影片链接或 BV 号"); return; }
+        long request = media.requestSelection(); String cookie = apiCookie(); busy = true; render();
+        pendingWork = mediaWork.submit(() -> {
+            try {
+                BilibiliMediaResolver.Resolved resolved=resolver.input(value,cookie);
+                if(resolved.catalog.size()>1 && !hasExplicitPart(value)) { main.post(()->{if(!destroyed&&media.currentSelectionRequest(request)){busy=false;ui.showQueueCatalog(resolved.catalog);}});return; }
+                RoomPlaylist.Item item=queueItem(resolved);
+                main.post(()->{if(!destroyed&&media.currentSelectionRequest(request)){busy=false;stagedPlaylistItem=item;ui.closePlaylistInput();ui.showQueuePreview(item);render();}});
+            } catch (Exception error) { main.post(() -> { if (!destroyed && media.currentSelectionRequest(request)) { busy = false; String safe=error instanceof PlaybackFailure ? ((PlaybackFailure) error).safeMessage() : "影片解析失败，请检查链接后重试";ui.playlistPreviewFailed(safe);status(safe); } }); }
+        });
+    }
+    @Override public void addStagedPlaylistPreview() {
+        if(stagedPlaylistItem==null){status("请先解析并预览一条影片");return;}
+        RoomPlaylist.Item item=stagedPlaylistItem;stagedPlaylistItem=null;ui.clearQueuePreview();addDraftItem(item);ui.closePlaylistInput();
+    }
+    private void addDraftItem(RoomPlaylist.Item item) {
+        if (playlistHandoff != null) return;
+        if (inRoom()) {
+            if (!roomPlaylistSupported) { status("当前云端房间暂不支持同步片单"); return; }
+            if (!host()) { status("片单由房主操作"); return; }
+            java.util.List<RoomPlaylist.Item> items=new java.util.ArrayList<>(playlist.items);
+            if (items.size() >= RoomPlaylist.MAX_ITEMS) { status("片单最多 20 条"); return; }
+            if (contains(items,item.media) || playlist.current != null && RoomPlaylist.same(playlist.current.media,item.media)) { status("已在片单中"); return; }
+            items.add(item); sendPlaylistSet(items,false); return;
+        }
+        if (media.selected() != null && !inRoom()) {
+            java.util.List<RoomPlaylist.Item> items=new java.util.ArrayList<>(playlist.items);
+            if (items.size() >= RoomPlaylist.MAX_ITEMS) { status("片单最多 20 条"); return; }
+            if (contains(items,item.media) || playlist.current != null && RoomPlaylist.same(playlist.current.media,item.media)) { status("已在片单中"); return; }
+            items.add(item); soloPlaylistActive = true;
+            playlist=new RoomPlaylist(playlist.revision+1,playlist.autoplay,items,playlist.current,playlist.finished); status("已加入片单"); render(); return;
+        }
+        if (draftPlaylist.size() >= RoomPlaylist.MAX_ITEMS) { status("片单最多 20 条"); return; }
+        if (contains(draftPlaylist, item.media)) { status("已在片单中"); return; }
+        draftPlaylist.add(item); persistDraft(); status("已加入片单"); render();
+    }
+    private void persistDraft() {
+        try { preferences().edit().putString("playlistDraft", RoomPlaylist.toJson(draftPlaylist).toString()).apply(); }
+        catch (Exception error) { status("片单草稿未能保存"); }
+    }
+    private static boolean contains(java.util.List<RoomPlaylist.Item> items, JSONObject identity) {
+        for (RoomPlaylist.Item item : items) if (RoomPlaylist.same(item.media, identity)) return true; return false;
+    }
+    @Override public void homePlaylistAction(String action, int index) {
+        if ("remove".equals(action) && index >= 0 && index < draftPlaylist.size()) { draftPlaylist.remove(index); persistDraft(); render(); }
+        else if ("moveUp".equals(action) && index > 0 && index < draftPlaylist.size()) { java.util.Collections.swap(draftPlaylist,index,index-1); persistDraft(); render(); }
+        else if ("moveDown".equals(action) && index >= 0 && index+1 < draftPlaylist.size()) { java.util.Collections.swap(draftPlaylist,index,index+1); persistDraft(); render(); }
+        else if ("play".equals(action) || "create".equals(action)) {
+            if (draftPlaylist.isEmpty() && !("create".equals(action) && parkedSoloPlayback != null)) { status("片单还没有影片"); return; }
+            if ("create".equals(action)) createRoom("", true);
+            else playQueueItem(draftPlaylist.get(0));
+        }
+    }
+    private boolean pendingPlaylistStart;
+    private void playQueueItem(RoomPlaylist.Item item) {
+        try {
+            if (inRoom()) {
+                if (!host()) { status("片单由房主操作"); return; }
+                if (!roomPlaylistSupported) { status("当前云端房间暂不支持同步片单"); return; }
+                sendPlaylistSet(draftPlaylist, true);
+                return;
+            }
+            java.util.List<RoomPlaylist.Item> queue=new java.util.ArrayList<>(draftPlaylist);
+            int selected=0; for(int i=0;i<queue.size();i++) if(RoomPlaylist.same(queue.get(i).media,item.media)){selected=i;break;}
+            playlist = new RoomPlaylist(playlist.revision, true, queue, null, false).playAt(selected);
+            soloPlaylistActive = true; parkedSoloPlayback = null;
+            soloIntent = true; position = 0; openMedia(playlist.current.media, true);
+        } catch (Exception error) { status("无法开始播放片单"); }
+    }
+    @Override public void togglePlaylist() { if (ui != null) ui.togglePlaylist(); }
+    @Override public void closePlaylist() { if (ui != null) ui.closePlaylist(); }
+    private void sendPlaylistSet(java.util.List<RoomPlaylist.Item> items, boolean start) {
+        try {
+            if (!rooms.send(RoomPlaylist.setCommand(playlist.revision, items, playlist.autoplay, start)))
+                status("片单操作未发送，请重试");
+        } catch (Exception error) { status("片单操作未发送，请重试"); }
+    }
+    @Override public void roomPlaylistAction(String action, int index) {
+        if (playlistHandoff != null) return;
+        if (inRoom() && !roomPlaylistSupported) { status("当前云端房间暂不支持同步片单"); return; }
+        if (inRoom() && !host()) { status("片单由房主操作"); return; }
+        java.util.List<RoomPlaylist.Item> items = new java.util.ArrayList<>(playlist.items);
+        long expected = inRoom() ? playlist.revision : -1;
+        try {
+            if ("autoplay".equals(action)) {
+                if (inRoom()) rooms.send(RoomPlaylist.setCommand(expected, items, !playlist.autoplay, false));
+                else { soloPlaylistActive = true; playlist = new RoomPlaylist(playlist.revision,!playlist.autoplay,items,playlist.current,playlist.finished); }
+            } else if ("play".equals(action) && index >= 0 && index < items.size() && inRoom()) {
+                rooms.send(new JSONObject().put("type","playlistPlay").put("revision",expected).put("mediaRevision",mediaRevision).put("index",index));
+            } else if ("play".equals(action) && index >= 0 && index < items.size()) {
+                playlist=playlist.playAt(index);
+                soloIntent=true;position=0;failure=null;openMedia(playlist.current.media,true);
+            } else if ("retry".equals(action)) retryPlayback();
+            else if ("skip".equals(action)) {
+                if (inRoom() && !items.isEmpty()) rooms.send(new JSONObject().put("type","playlistPlay").put("revision",expected).put("mediaRevision",mediaRevision).put("index",0));
+                else if (!inRoom() && !items.isEmpty()) startNextSoloQueueItem();
+                else if (!inRoom()) { playlist=new RoomPlaylist(playlist.revision,playlist.autoplay,items,playlist.current,true); failure=null; status("片单已播完"); }
+            }
+            else if (index >= 0 && index < items.size()) {
+                if ("remove".equals(action)) items.remove(index);
+                else if ("moveUp".equals(action) && index > 0) java.util.Collections.swap(items,index,index-1);
+                else if ("moveDown".equals(action) && index+1 < items.size()) java.util.Collections.swap(items,index,index+1);
+                if (inRoom()) sendPlaylistSet(items,false);
+                else playlist = new RoomPlaylist(playlist.revision + 1,playlist.autoplay,items,playlist.current,playlist.finished);
+            }
+        } catch (Exception error) { status("片单操作未发送，请重试"); }
+        render();
+    }
     private void openResolved(BilibiliMediaResolver.Resolved resolved) {
+        if (!inRoom()) {
+            RoomPlaylist.Item selected=queueItem(resolved);
+            java.util.List<RoomPlaylist.Item> remaining=new java.util.ArrayList<>(playlist.items);
+            for(int i=0;i<remaining.size();i++) if(RoomPlaylist.same(remaining.get(i).media,selected.media)){remaining.remove(i);break;}
+            playlist=new RoomPlaylist(playlist.revision+1,playlist.autoplay,remaining,selected,false);
+        }
         long token = beginMedia(resolved.media);
         acceptResolved(token, resolved, apiCookie());
     }
@@ -480,7 +648,9 @@ public final class MainActivity extends Activity implements RoomClient.Listener,
             case ENDED:
                 if (!media.ended(token)) return;
                 actuallyPlaying = false; soloIntent = false;
-                if (host() && connected) command("pause");
+                if (host() && connected && roomPlaylistSupported) publishPlaylistEnd();
+                else if (host() && connected) command("pause");
+                else if (!inRoom() && playlistHandoff == null) handleSoloQueueEnded();
                 break;
             case IDLE:
                 return;
@@ -507,6 +677,25 @@ public final class MainActivity extends Activity implements RoomClient.Listener,
             }
         }
         render();
+    }
+    private void startNextSoloQueueItem() {
+        if (playlist.items.isEmpty()) return;
+        playlist=playlist.playAt(0);
+        failure=null; soloIntent=true; position=0; openMedia(playlist.current.media,true); render();
+    }
+    private void handleSoloQueueEnded() {
+        if (playlist.current == null) return;
+        if (playlist.autoplay && !playlist.items.isEmpty()) startNextSoloQueueItem();
+        else {
+            playlist = playlist.ended();
+            if (playlist.finished) notice = "片单已播完";
+        }
+    }
+    private void publishPlaylistEnd() {
+        try {
+            if (!rooms.send(new JSONObject().put("type", "playlistEnded").put("mediaRevision", mediaRevision)))
+                status("片单进度未能同步，请重试");
+        } catch (Exception error) { status("片单进度未能同步，请重试"); }
     }
     @Override public void onProgress(long token, double sample, double total, boolean playing) {
         if (destroyed || token != media.generation() || !Double.isFinite(sample) || sample < 0) return;
@@ -581,6 +770,7 @@ public final class MainActivity extends Activity implements RoomClient.Listener,
         }
     }
     @Override public void credentials(String code, String client) {
+        if (creatingFromSoloPlaylist) { provisionalRoomReceived = true; return; }
         // Capture at the actual solo-to-room boundary, after any playback during connection setup.
         if (hostRestorePending && pendingRoomMedia != null && !inRoom()
                 && MediaIdentity.key(pendingRoomMedia).equals(media.key())) {
@@ -590,14 +780,29 @@ public final class MainActivity extends Activity implements RoomClient.Listener,
     }
     @Override public void message(JSONObject message) {
         if (destroyed) return;
-        switch (message.optString("type")) {
+        String type = message.optString("type");
+        if (playlistHandoff != null) {
+            if ("snapshot".equals(type)) acceptPlaylistHandoff(message.optJSONObject("snapshot"));
+            else if ("error".equals(type)) failPlaylistHandoff(roomError(message.optString("code")));
+            else if ("transportLost".equals(type) || "closed".equals(type) || "left".equals(type))
+                failPlaylistHandoff("同步片单时房间连接已断开");
+            return;
+        }
+        switch (type) {
             case "welcome":
-                connected = true; connecting = false;
-                role = message.optString("role"); memberId = message.optString("memberId");
-                version = -1; syncRevision = -1; publishedReady = null; publishedBuffering = null;
-                applySnapshot(message.optJSONObject("snapshot"), true);
+                if (creatingFromSoloPlaylist) { beginPlaylistHandoff(message); return; }
+                acceptRoomWelcome(message, message.optJSONObject("snapshot"), false);
                 if (host()) {
                     if (!pendingInput.isEmpty()) { String input = pendingInput; pendingInput = ""; selectMedia(input); }
+                    else if (pendingPlaylistStart) {
+                        pendingPlaylistStart = false;
+                        if (roomPlaylistSupported) sendPlaylistSet(draftPlaylist, true);
+                        else {
+                            leaveRoom();
+                            status("当前云端房间暂不支持同步片单，本机草稿已保留");
+                            return;
+                        }
+                    }
                     else if (pendingRoomMedia != null) { JSONObject identity = pendingRoomMedia; pendingRoomMedia = null; sendMediaSelection(identity); }
                 }
                 publishPreparation(true);
@@ -628,23 +833,99 @@ public final class MainActivity extends Activity implements RoomClient.Listener,
             case "error":
                 String code = message.optString("code");
                 if (RoomClient.terminal(code)) clearRoom(roomError(code), !"room_full".equals(code));
+                else if ("playlist_conflict".equals(code)) status("片单已被其他操作更新，请稍后刷新再试");
+                else if ("playlist_invalid".equals(code)) status("片单内容无效，请检查条目后重试");
+                else if ("playlist_duplicate".equals(code)) status("片单中已有相同影片");
+                else if ("media_changed".equals(code)) status("当前影片已变化，请刷新片单后重试");
                 else status(roomError(code));
                 break;
             default: break;
         }
     }
+
+    private void beginPlaylistHandoff(JSONObject welcome) {
+        if (!"host".equals(welcome.optString("role"))) { failPlaylistHandoff("无法确认房主身份"); return; }
+        playlistWelcome = welcome;
+        playlistConnectionProgress = rooms.progress();
+        playlistHandoff = new PlaylistRoomHandoff(playlist);
+        try {
+            playlistHandoff.begin(welcome.optJSONObject("snapshot"), rooms::send);
+            main.postDelayed(playlistHandoffDeadline, 10_000);
+            render();
+        } catch (Exception error) { reportPlaylistHandoffError(error); }
+    }
+
+    private void acceptPlaylistHandoff(JSONObject next) {
+        if (next == null) return;
+        boolean fromHome = parkedSoloPlayback != null;
+        try {
+            PlaylistRoomHandoff.Playback sample = fromHome ? parkedSoloPlayback : sampleSoloPlayback();
+            if (!playlistHandoff.accept(next, sample, rooms::send)) return;
+        } catch (Exception error) { reportPlaylistHandoffError(error); return; }
+        JSONObject welcome = playlistWelcome;
+        boolean finishedWhileConnecting = media.state() == MediaSession.State.ENDED;
+        resetPlaylistHandoff();
+        acceptRoomWelcome(welcome, next, fromHome);
+        if (finishedWhileConnecting) publishPlaylistEnd();
+        if (playback != null) playback.setForeground(foreground);
+        render();
+    }
+
+    private void acceptRoomWelcome(JSONObject welcome, JSONObject firstSnapshot, boolean reopenFromHome) {
+        connected = true; connecting = false; room = welcome.optString("roomCode");
+        role = welcome.optString("role"); memberId = welcome.optString("memberId");
+        version = -1; syncRevision = -1; publishedReady = null; publishedBuffering = null;
+        parkedSoloPlayback = null; soloPlaylistActive = false;
+        if (reopenFromHome) {
+            position = firstSnapshot.optDouble("positionSeconds", 0);
+            currentRate = firstSnapshot.optDouble("rate", 1);
+            openMedia(firstSnapshot.optJSONObject("media"), false);
+        }
+        applySnapshot(firstSnapshot, true);
+    }
+
+    private void resetPlaylistHandoff() {
+        main.removeCallbacks(playlistHandoffDeadline);
+        creatingFromSoloPlaylist = false; provisionalRoomReceived = false;
+        playlistHandoff = null; playlistWelcome = null; playlistConnectionProgress = null;
+    }
+
+    private void reportPlaylistHandoffError(Exception error) {
+        failPlaylistHandoff(error instanceof IllegalStateException ? error.getMessage() : "未能同步当前片单");
+    }
+
+    private void failPlaylistHandoff(String why) {
+        cancelRoomConnection();
+        status(why + "，本机片单已保留");
+    }
+
+    private PlaylistRoomHandoff.Playback sampleSoloPlayback() {
+        double sample = duration > 0 ? Math.min(position, duration) : position;
+        return new PlaylistRoomHandoff.Playback(Math.min(sample, 86_400), currentRate, soloIntent, media.ready(), media.buffering());
+    }
+
     private void applySnapshot(JSONObject next, boolean force) {
         if (next == null) return;
         long revision = next.optLong("version", -1);
         if (!force && revision <= version) return;
         version = Math.max(version, revision); snapshot = next;
+        long previousMediaRevision=mediaRevision;
+        JSONObject rawPlaylist = next.optJSONObject("playlist");
+        roomPlaylistSupported = rawPlaylist != null;
+        if (rawPlaylist != null) {
+            try { playlist = RoomPlaylist.parse(rawPlaylist); }
+            catch (Exception error) { roomPlaylistSupported = false; status("收到的房间片单无效，暂不可同步"); }
+        } else playlist=RoomPlaylist.empty();
+        mediaRevision = Math.max(0, next.optLong("mediaRevision", 0));
+        boolean mediaRevisionChanged=mediaRevision != previousMediaRevision;
+        if (mediaRevisionChanged) { publishedReady=null; publishedBuffering=null; }
         JSONObject selected = next.optJSONObject("media");
         if (selected == null) {
             if (media.selected() != null) clearMedia();
         } else if (!MediaIdentity.key(selected).equals(media.key())) {
             openMedia(selected, true);
         } else {
-            applyCurrent(force); publishPreparation(false);
+            applyCurrent(force || mediaRevisionChanged); publishPreparation(mediaRevisionChanged);
         }
         render();
     }
@@ -654,6 +935,16 @@ public final class MainActivity extends Activity implements RoomClient.Listener,
         double target = MediaIdentity.targetPosition(snapshot, System.currentTimeMillis(), clockOffset);
         double speed = snapshot.optDouble("rate", 1);
         if (!Double.isFinite(target) || !Double.isFinite(speed) || target < 0 || target > 86400 || speed < .25 || speed > 3) return;
+        if (playback instanceof OfficialPlaybackAdapter) {
+            JSONObject playlistState=snapshot.optJSONObject("playlist");
+            JSONObject current=playlistState==null?null:playlistState.optJSONObject("current");
+            JSONObject hostState=snapshot.optJSONObject("host");
+            boolean warmup=host() && roomPlaylistSupported && current!=null
+                    && RoomPlaylist.same(current.optJSONObject("media"),media.selected())
+                    && snapshot.optBoolean("waitingForReady") && hostState!=null && !hostState.optBoolean("ready")
+                    && Math.abs(snapshot.optDouble("positionSeconds",0)) < 0.001;
+            ((OfficialPlaybackAdapter)playback).setRoomStartWarmup(warmup);
+        }
         long nextSync = snapshot.optLong("syncRevision", 0);
         boolean align = force || nextSync != syncRevision;
         currentRate = speed;
@@ -680,19 +971,23 @@ public final class MainActivity extends Activity implements RoomClient.Listener,
         status("邀请链接已复制");
     }
     @Override public void leaveRoom() {
+        if (creatingFromSoloPlaylist) { cancelRoomConnection(); return; }
         if (inRoom() || connecting) {
             pendingRoomConnect = null;
             if (roomService != null) roomService.stopRoom(true);
             clearRoom("已退出房间，可在本机继续观看", true);
-        } else clearMedia();
+        } else returnToLibrary();
     }
     private void clearRoom(String message, boolean forget) {
         if (roomService != null) roomService.stopRoom(false);
         media.clearRoomSync(); lastRoomCorrectionAt = -1;
         roomEpoch++; room = ""; role = ""; memberId = ""; connected = false; connecting = false;
         snapshot = null; version = -1; syncRevision = -1;
+        playlist=RoomPlaylist.empty(); roomPlaylistSupported=false; mediaRevision=0;
+        resetPlaylistHandoff(); soloPlaylistActive = false; parkedSoloPlayback = null;
         pendingInput = ""; pendingRoomMedia = null; publishedReady = null; publishedBuffering = null; nicknames.clear();
         hostRestorePending = false;
+        pendingPlaylistStart=false;
         soloIntent = false; notice = message;
         if (forget) {
             if (roomService != null) roomService.forgetSavedRoom();
@@ -700,6 +995,15 @@ public final class MainActivity extends Activity implements RoomClient.Listener,
         }
         if (playback != null) playback.apply(position, currentRate, false, false);
         render();
+    }
+    private void returnToLibrary() {
+        if (soloPlaylistActive && playlist.current != null && MediaIdentity.key(playlist.current.media).equals(media.key())) {
+            PlaylistRoomHandoff.Playback current = sampleSoloPlayback();
+            parkedSoloPlayback = new PlaylistRoomHandoff.Playback(current.position(), current.rate(), current.playing(), false, true);
+        } else {
+            soloPlaylistActive = false; parkedSoloPlayback = null; playlist = RoomPlaylist.empty();
+        }
+        clearMedia();
     }
     private void clearMedia() {
         cancelWork(); media.reset(); busy = false; failure = null; actuallyPlaying = false; soloIntent = false;
@@ -793,7 +1097,11 @@ public final class MainActivity extends Activity implements RoomClient.Listener,
         catch (Exception error) { status("房间操作未发送，请重试"); }
     }
     private boolean commandFlag(String type, String key, boolean value) {
-        try { return rooms.send(new JSONObject().put("type", type).put(key, value)); }
+        try {
+            JSONObject command = new JSONObject().put("type", type).put(key, value);
+            if (roomPlaylistSupported) command.put("mediaRevision", mediaRevision);
+            return rooms.send(command);
+        }
         catch (Exception error) { status("本机准备状态未发送，请重连"); return false; }
     }
     @Override public void status(String value) {
@@ -807,11 +1115,16 @@ public final class MainActivity extends Activity implements RoomClient.Listener,
         CinemaUi.Model model = new CinemaUi.Model();
         model.inRoom = inRoom(); model.isHost = host(); model.connected = !inRoom() || connected;
         model.canControl = canControl(); model.busy = busy || connecting;
-        model.roomConnection = rooms == null ? null : rooms.progress();
+        model.roomConnection = playlistConnectionProgress != null ? playlistConnectionProgress : rooms == null ? null : rooms.progress();
         model.canRestore = !preferences().getString("room", "").isEmpty();
         model.loggedIn = loggedIn; model.accountLabel = loggedIn ? "本机登录已保存" : "B站登录";
         model.nickname = preferences().getString("nickname", "影友");
         model.roomTitle = "观影房间";
+        model.playlist = playlist; model.draftPlaylist = new java.util.ArrayList<>(draftPlaylist);
+        model.canHostParkedPlaylist = parkedSoloPlayback != null;
+        model.playlistSupported = !inRoom() || roomPlaylistSupported;
+        model.playlistEditable = !inRoom() || (host() && connected && roomPlaylistSupported);
+        model.previewReady = previewPlaylistItem != null;
         model.mediaTitle = title; model.rate = currentRate; model.notice = notice;
         model.catalog = mediaCatalog;
         model.subtitles = subtitles;
@@ -891,6 +1204,10 @@ public final class MainActivity extends Activity implements RoomClient.Listener,
             case "room_full": return "房间已满，最多5人";
             case "host_only": return "该操作由房主控制";
             case "rate_limited": return "操作过于频繁，请稍后重试";
+            case "playlist_conflict": return "片单已更新，请刷新后重试";
+            case "playlist_invalid": return "片单内容无效";
+            case "playlist_duplicate": return "片单中已有相同影片";
+            case "media_changed": return "当前影片已变化";
             case "room_unavailable": case "room_not_found": case "room_expired": return "房间已结束或邀请已失效，请重新加入";
             case "invalid_client": case "invalid_client_id": case "client_expired": return "重连凭据已失效，请重新加入";
             default: return "房间操作未完成，请检查连接后重试";
@@ -901,7 +1218,7 @@ public final class MainActivity extends Activity implements RoomClient.Listener,
         if (connectionUnresolved()) { cancelRoomConnection(); return; }
         if (inRoom()) new AlertDialog.Builder(this).setMessage("退出当前房间？").setNegativeButton("继续观看", null)
             .setPositiveButton("退出房间", (dialog, which) -> leaveRoom()).show();
-        else if (media.selected() != null) clearMedia();
+        else if (media.selected() != null) returnToLibrary();
         else super.onBackPressed();
     }
     @Override public void onConfigurationChanged(Configuration configuration) {

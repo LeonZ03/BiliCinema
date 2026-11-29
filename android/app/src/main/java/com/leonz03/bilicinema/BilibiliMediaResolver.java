@@ -239,8 +239,13 @@ final class BilibiliMediaResolver {
 
     /** Public artwork is fetched without credentials, bounded before decoding on the client. */
     byte[] cover(Resolved resolved) throws Exception {
-        HttpUrl url = HttpUrl.parse(resolved.cover.startsWith("//") ? "https:" + resolved.cover : resolved.cover);
-        if (url == null || !(url.host().endsWith(".hdslb.com") || url.host().endsWith(".bilibili.com"))
+        return cover(resolved.cover);
+    }
+
+    byte[] cover(String reference) throws Exception {
+        HttpUrl url = HttpUrl.parse(reference.startsWith("//") ? "https:" + reference : reference);
+        if (url == null || !(url.host().endsWith(".hdslb.com") || url.host().endsWith(".bilibili.com")
+                || url.host().endsWith(".biliimg.com"))
                 || !url.username().isEmpty() || !url.password().isEmpty()
                 || (url.port() != 80 && url.port() != 443)) throw new IOException("Cover unavailable");
         url = url.newBuilder().scheme("https").build();

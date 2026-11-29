@@ -34,7 +34,7 @@ The legacy .NET server keeps at most 256 in-memory rooms. Both implementations a
 
 ## Wire protocol (JSON over WebSocket)
 
-Messages are UTF-8 JSON objects, at most 4096 bytes each. The first message must be `create` or `join`:
+Messages are UTF-8 JSON objects. The limit for client messages is 4096 bytes, with a 16384-byte limit for v2 `playlistSet`. The first message must be `create` or `join`:
 
 ```json
 {"type":"create"}
@@ -62,7 +62,7 @@ Only the host may send the authority commands:
 {"type":"close"}
 ```
 
-The `media` object accepts positive `episodeId`, `aid`, or `cid` integers and/or a 12-character `bvid` starting with `BV`. At least one identifier is required. No URL, title, account name, or extra fields are accepted. Seek position is 0–86400 seconds; rate is 0.25–3. A selection resets every member's ready state and pauses the room.
+The `media` object accepts positive `episodeId`, `aid`, or `cid` integers and/or a 12-character `bvid` starting with `BV`. A playable identity resolves by episode ID, BVID or AID, and CID can identify a particular part when paired with its video. No URL, title, account name, or extra fields are accepted inside `media`. Seek position is 0–86400 seconds; rate is 0.25–3. A selection resets every member's ready state and pauses the room.
 
 The host owns the room timeline. A host `play` request starts as soon as the host is online, ready and not buffering, regardless of guest readiness. While play is requested or active, an unready or buffering host pauses the room and makes `waitingForReady` true while preserving play intent. Once the host is ready and buffering clears, playback resumes automatically. An explicit host `pause` clears that intent, so a later readiness or buffering update cannot restart playback.
 
@@ -75,6 +75,16 @@ commands are rejected. The snapshot's `syncRevision` increases for each accepted
 sample so guests align immediately even when drift is below the normal tolerance.
 The host's readiness and buffering still gate playback; synchronization cannot
 bypass them. Guest preparation does not delay an accepted host sample.
+
+### Cloud v2 playlist
+
+The Cloudflare room adds `mediaRevision` and `playlist` to snapshots. The playlist contains `revision`, `autoplay`, `items`, `current` and `finished`. Each item carries `media` and `title`, with optional `durationSeconds` and a public Bilibili CDN `cover`. Pending items are capped at 20. The same latest state is included in joins and reconnects.
+
+- `playlistSet` accepts the current playlist `revision`, `items`, and `autoplay`. Set `start: true` to select the first item and start the remaining queue atomically.
+- `playlistPlay` accepts `revision`, `mediaRevision`, and the zero-based pending `index`. The selected item becomes current and the other items keep their order.
+- `playlistEnded` accepts the `mediaRevision` that actually finished playing. The server advances at most once for that revision. With autoplay off or no pending item, it marks the current video finished and pauses.
+
+Only the host sends these commands. `ready` and `buffering` can include the matching `mediaRevision`. After a playlist transition, the host must report readiness for that revision before the room starts the next item. A normal `select` keeps the pending order and removes the selected identity if queued. The legacy .NET host does not support the playlist extension.
 
 All members may send:
 

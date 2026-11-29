@@ -4,7 +4,9 @@ using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.WebSockets;
+using System.Text.Encodings.Web;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -13,7 +15,10 @@ namespace DownKyi.Services.Watch;
 internal sealed class WatchRoomClient : IAsyncDisposable
 {
     private const int MaxMessageBytes = 16 * 1024;
-    private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
+    private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web)
+    {
+        Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping
+    };
     private ClientWebSocket? _socket;
     private CancellationTokenSource? _receiveCancellation;
     private Task? _receiveTask;
@@ -26,6 +31,7 @@ internal sealed class WatchRoomClient : IAsyncDisposable
     public event Action<WatchRoomHostAction>? HostActionReceived;
     public event Action? Disconnected;
     public event Action? Closed;
+    public event Action<string>? PlaylistRejected;
 
     public string? RoomCode { get; private set; }
     public string? ClientId { get; private set; }
@@ -186,6 +192,37 @@ internal sealed class WatchRoomClient : IAsyncDisposable
         }
     }
 
+    internal async Task<WatchRoomSnapshot> PublishExistingPlaybackAsync(WatchRoomMedia media,
+        BilibiliPlaybackState state, bool buffering, long previousSyncRevision, CancellationToken cancellationToken)
+    {
+        using var connection = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, ConnectionCancellation);
+        var token = connection.Token;
+        var acknowledgment = new TaskCompletionSource<WatchRoomSnapshot>(TaskCreationOptions.RunContinuationsAsynchronously);
+        SnapshotReceived += ConfirmPlayback;
+        try
+        {
+            await SendAsync(new { type = "select", media }, token).ConfigureAwait(false);
+            await SendAsync(new
+            {
+                type = "sync",
+                media,
+                positionSeconds = state.PositionSeconds,
+                rate = state.Rate,
+                playing = state.Playing
+            }, token).ConfigureAwait(false);
+            await SendAsync(new { type = "buffering", buffering }, token).ConfigureAwait(false);
+            await SendAsync(new { type = "ready", ready = true }, token).ConfigureAwait(false);
+            return await acknowledgment.Task.WaitAsync(TimeSpan.FromSeconds(10), token).ConfigureAwait(false);
+        }
+        finally { SnapshotReceived -= ConfirmPlayback; }
+
+        void ConfirmPlayback(WatchRoomSnapshot snapshot)
+        {
+            if (snapshot.Media == media && snapshot.SyncRevision > previousSyncRevision
+                && snapshot.Host is { Ready: true }) acknowledgment.TrySetResult(snapshot);
+        }
+    }
+
     public Task PingAsync(CancellationToken cancellationToken)
     {
         _lastPingUnixMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
@@ -253,26 +290,13 @@ internal sealed class WatchRoomClient : IAsyncDisposable
                 {
                     HandleHostAction(root);
                 }
-                else if (type == "pong"
-                         && root.TryGetProperty("clientTimeUnixMs", out var sent)
-                         && root.TryGetProperty("serverTimeUnixMs", out var server))
+                else if (type == "error")
                 {
-                    var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-                    var sentMs = sent.GetInt64();
-                    if (sentMs == _lastPingUnixMs && now >= sentMs)
-                    {
-                        var roundTrip = now - sentMs;
-                        var offset = server.GetInt64() - (sentMs + now) / 2.0;
-                        // Reject unusually slow samples. A tunnel can occasionally queue a ping.
-                        if (!HasClockEstimate || roundTrip < Math.Max(250, RoundTripMilliseconds * 2))
-                        {
-                            ClockOffsetMilliseconds = HasClockEstimate
-                                ? ClockOffsetMilliseconds * 0.75 + offset * 0.25 : offset;
-                            RoundTripMilliseconds = HasClockEstimate
-                                ? RoundTripMilliseconds * 0.75 + roundTrip * 0.25 : roundTrip;
-                            HasClockEstimate = true;
-                        }
-                    }
+                    HandlePlaylistError(root);
+                }
+                else if (type == "pong")
+                {
+                    UpdateClockEstimate(root);
                 }
                 else if (type == "closed")
                 {
@@ -310,6 +334,34 @@ internal sealed class WatchRoomClient : IAsyncDisposable
         {
             HostActionReceived?.Invoke(action);
         }
+    }
+
+    private void HandlePlaylistError(JsonElement root)
+    {
+        if (root.TryGetProperty("code", out var code) && code.ValueKind == JsonValueKind.String
+            && code.GetString() is { } error
+            && root.TryGetProperty("requestType", out var requestType) && requestType.ValueKind == JsonValueKind.String
+            && requestType.GetString() is "playlistSet" or "playlistPlay")
+        {
+            PlaylistRejected?.Invoke(error);
+        }
+    }
+
+    private void UpdateClockEstimate(JsonElement root)
+    {
+        if (!root.TryGetProperty("clientTimeUnixMs", out var sent)
+            || !root.TryGetProperty("serverTimeUnixMs", out var server)) return;
+        var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        var sentMs = sent.GetInt64();
+        if (sentMs != _lastPingUnixMs || now < sentMs) return;
+
+        var roundTrip = now - sentMs;
+        // Reject unusually slow samples. A tunnel can occasionally queue a ping.
+        if (HasClockEstimate && roundTrip >= Math.Max(250, RoundTripMilliseconds * 2)) return;
+        var offset = server.GetInt64() - (sentMs + now) / 2.0;
+        ClockOffsetMilliseconds = HasClockEstimate ? ClockOffsetMilliseconds * 0.75 + offset * 0.25 : offset;
+        RoundTripMilliseconds = HasClockEstimate ? RoundTripMilliseconds * 0.75 + roundTrip * 0.25 : roundTrip;
+        HasClockEstimate = true;
     }
 
     private static WatchRoomChatMessage? ParseChat(JsonElement root)
@@ -383,9 +435,13 @@ internal sealed class WatchRoomClient : IAsyncDisposable
 
 internal sealed record WatchRoomMedia
 {
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public long EpisodeId { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public long Aid { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? Bvid { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public long Cid { get; init; }
 }
 
@@ -419,6 +475,8 @@ internal sealed record WatchRoomSnapshot
 {
     public long Version { get; init; }
     public long SyncRevision { get; init; }
+    public long MediaRevision { get; init; }
+    public WatchRoomPlaylist? Playlist { get; init; }
     public WatchRoomMedia? Media { get; init; }
     public double PositionSeconds { get; init; }
     public bool Playing { get; init; }

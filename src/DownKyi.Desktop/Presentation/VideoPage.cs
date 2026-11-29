@@ -43,6 +43,7 @@ internal class VideoPage : ObservableObject
     public string FirstFrame { get; set; } = string.Empty;
 
     public int Page { get; set; }
+    public double MetadataDurationSeconds { get; set; }
 
     private bool isSelected;
 

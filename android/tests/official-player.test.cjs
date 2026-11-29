@@ -11,7 +11,7 @@ const script = readFileSync(resolve(__dirname, '../app/src/main/assets/official-
 function fixture({ cid = 20, duration = 120, playing = true, playError, viewportContent } = {}) {
   const handlers = {};
   const state = { playing, rate: 1, seek: null };
-  const video = { duration, readyState: 4, currentTime: 0, playbackRate: 1, paused: true, ended: false,
+  const video = { duration, readyState: 4, currentTime: 0, playbackRate: 1, paused: true, ended: false, muted: false,
     parentElement: null, style: { setProperty() {} }, calls: 0, pause() { this.paused = true; },
     play() { this.calls++; return playError ? Promise.reject({ name: playError }) : Promise.resolve(); },
     addEventListener(name, fn) { handlers[name] = fn; } };
@@ -56,6 +56,30 @@ test('cold media can receive play before metadata exists, without claiming readi
   const result = f.tick();
   assert.equal(f.video.calls, 1);
   assert.equal(result.duration, 0); assert.equal(result.readyState, 0);
+});
+
+test('a queued official video warms up muted and waits for the room once ready', async () => {
+  const f = fixture({ duration: NaN, playing: false });
+  f.state.roomWarmup = true;
+  f.video.readyState = 0;
+  const cold = f.tick();
+  assert.equal(cold.duration, 0);
+  assert.equal(f.video.calls, 1);
+  assert.equal(f.video.muted, true);
+  await Promise.resolve();
+
+  f.video.paused = false;
+  f.video.duration = 120;
+  f.video.readyState = 3;
+  f.tick();
+  assert.equal(f.video.paused, true);
+  assert.equal(f.video.calls, 1);
+
+  f.state.roomWarmup = false;
+  f.state.playing = true;
+  f.tick();
+  assert.equal(f.video.muted, false);
+  assert.equal(f.video.calls, 2);
 });
 
 test('a host pause during metadata loading cancels the retained play request', async () => {
