@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
+using System.Diagnostics.CodeAnalysis;
 using System.Threading;
 using System.Threading.Tasks;
 using CommunityToolkit.Mvvm.ComponentModel;
@@ -112,12 +113,14 @@ internal class VideoPage : ObservableObject
 
     private VideoQuality videoQuality = new();
 
+    [AllowNull]
     public VideoQuality VideoQuality
     {
         get => videoQuality;
         set
         {
-            if (ReferenceEquals(videoQuality, value))
+            // Replacing the ComboBox items briefly clears SelectedItem before the new quality is assigned.
+            if (value is null || ReferenceEquals(videoQuality, value))
             {
                 return;
             }

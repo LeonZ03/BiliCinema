@@ -7,6 +7,8 @@ using Avalonia.Media;
 using Avalonia.Styling;
 using Avalonia.Themes.Fluent;
 using Avalonia.VisualTree;
+using DownKyi.Core.BiliApi.VideoStream.Models;
+using DownKyi.Core.Utils;
 using DownKyi.Presentation;
 using DownKyi.Views;
 using ShapePath = Avalonia.Controls.Shapes.Path;
@@ -203,6 +205,99 @@ public sealed class VideoDetailSelectionVisualStateTests
     [AvaloniaFact]
     public Task ChoiceCellsKeepCellCueUntilComboBoxOwnsFocus()
     {
+        var page = CreatePage("Focus fixture");
+        return WithSelectionGridAsync(page, (window, dataGrid) =>
+        {
+            var cells = dataGrid
+                .GetVisualDescendants()
+                .OfType<DataGridCell>()
+                .ToArray();
+            var choiceCells = cells
+                .Where(cell => cell.GetVisualDescendants().OfType<ComboBox>().Any())
+                .ToArray();
+            Assert.Equal(3, choiceCells.Length);
+
+            var textCell = Assert.Single(
+                cells,
+                cell => cell
+                    .GetVisualDescendants()
+                    .OfType<TextBlock>()
+                    .Any(text => text.Text == page.Name));
+            Assert.True(textCell.Focus());
+            window.UpdateLayout();
+            Assert.True(FindCellFocusVisual(textCell).IsVisible);
+
+            foreach (var choiceCell in choiceCells)
+            {
+                Assert.True(choiceCell.Focus());
+                window.UpdateLayout();
+                Assert.True(choiceCell.IsFocused);
+                Assert.True(FindCellFocusVisual(choiceCell).IsVisible);
+
+                var comboBox = Assert.Single(
+                    choiceCell.GetVisualDescendants().OfType<ComboBox>());
+                Assert.True(comboBox.Focus());
+                window.UpdateLayout();
+                Assert.False(choiceCell.IsFocused);
+                Assert.True(choiceCell.IsKeyboardFocusWithin);
+                Assert.True(comboBox.IsKeyboardFocusWithin);
+                Assert.False(FindCellFocusVisual(choiceCell).IsVisible);
+            }
+        });
+    }
+
+    [AvaloniaFact]
+    public Task RefreshingVideoQualitiesKeepsTheSelectionAndCodecBound()
+    {
+        var page = CreatePage("Quality fixture");
+        page.PlayUrl = new PlayUrl
+        {
+            Dash = new PlayUrlDash
+            {
+                Duration = 10,
+                Video =
+                [
+                    new PlayUrlDashVideo { Id = 80, CodecId = 7, Bandwidth = 16_000 },
+                    new PlayUrlDashVideo { Id = 64, CodecId = 12, Bandwidth = 6_000 },
+                    new PlayUrlDashVideo { Id = 64, CodecId = 7, Bandwidth = 8_000 }
+                ]
+            }
+        };
+        return WithSelectionGridAsync(page, (window, grid) =>
+        {
+            var choices = grid.GetVisualDescendants().OfType<ComboBox>().ToArray();
+            var quality = Assert.Single(choices, box => box.ItemsSource == page.VideoQualityList);
+            var codec = Assert.Single(choices, box => box.ItemsSource == page.VideoQuality.VideoCodecList);
+            var hd = new VideoQuality
+            {
+                Quality = 64,
+                QualityFormat = "720P",
+                VideoCodecList = ["H.265/HEVC", "H.264/AVC"],
+                SelectedVideoCodec = "H.265/HEVC"
+            };
+            var fullHd = CreateFullHdQuality();
+
+            page.VideoQualityList = [fullHd, hd];
+            Assert.False(DataValidationErrors.GetHasErrors(quality));
+            page.VideoQuality = fullHd;
+            window.UpdateLayout();
+
+            Assert.Same(fullHd, quality.SelectedItem);
+            quality.SelectedIndex = 1;
+            Assert.Same(hd, page.VideoQuality);
+            Assert.Equal("H.265/HEVC", codec.SelectedItem);
+            var size = Assert.Single(grid.GetVisualDescendants().OfType<TextBlock>(),
+                text => text.Text == "约 " + Format.FormatFileSize(7_500));
+
+            codec.SelectedIndex = 1;
+            window.UpdateLayout();
+            Assert.Equal("H.264/AVC", page.VideoQuality.SelectedVideoCodec);
+            Assert.Equal("约 " + Format.FormatFileSize(10_000), size.Text);
+        });
+    }
+
+    private static Task WithSelectionGridAsync(VideoPage page, Action<Window, DataGrid> verify)
+    {
         return AvaloniaTestDispatcher.RunAsync(() =>
         {
             var application = DesktopTestResources.EnsureProductThemeResources();
@@ -216,7 +311,6 @@ public sealed class VideoDetailSelectionVisualStateTests
             application.Styles.Insert(0, fluentTheme);
             application.Styles.Insert(1, dataGridStyles);
 
-            var page = CreatePage("Focus fixture");
             var view = new VideoDetailSelectionView();
             var dataGrid = Assert.IsType<DataGrid>(
                 view.FindControl<DataGrid>("NameVideoPages"));
@@ -237,41 +331,7 @@ public sealed class VideoDetailSelectionVisualStateTests
                     application.RequestedThemeVariant = theme;
                     window.UpdateLayout();
 
-                    var cells = dataGrid
-                        .GetVisualDescendants()
-                        .OfType<DataGridCell>()
-                        .ToArray();
-                    var choiceCells = cells
-                        .Where(cell => cell.GetVisualDescendants().OfType<ComboBox>().Any())
-                        .ToArray();
-                    Assert.Equal(3, choiceCells.Length);
-
-                    var textCell = Assert.Single(
-                        cells,
-                        cell => cell
-                            .GetVisualDescendants()
-                            .OfType<TextBlock>()
-                            .Any(text => text.Text == page.Name));
-                    Assert.True(textCell.Focus());
-                    window.UpdateLayout();
-                    Assert.True(FindCellFocusVisual(textCell).IsVisible);
-
-                    foreach (var choiceCell in choiceCells)
-                    {
-                        Assert.True(choiceCell.Focus());
-                        window.UpdateLayout();
-                        Assert.True(choiceCell.IsFocused);
-                        Assert.True(FindCellFocusVisual(choiceCell).IsVisible);
-
-                        var comboBox = Assert.Single(
-                            choiceCell.GetVisualDescendants().OfType<ComboBox>());
-                        Assert.True(comboBox.Focus());
-                        window.UpdateLayout();
-                        Assert.False(choiceCell.IsFocused);
-                        Assert.True(choiceCell.IsKeyboardFocusWithin);
-                        Assert.True(comboBox.IsKeyboardFocusWithin);
-                        Assert.False(FindCellFocusVisual(choiceCell).IsVisible);
-                    }
+                    verify(window, dataGrid);
                 }
             }
             finally
@@ -291,15 +351,17 @@ public sealed class VideoDetailSelectionVisualStateTests
             grid => grid.Name == "FocusVisual");
     }
 
+    private static VideoQuality CreateFullHdQuality() => new()
+    {
+        Quality = 80,
+        QualityFormat = "1080P",
+        VideoCodecList = ["H.264/AVC"],
+        SelectedVideoCodec = "H.264/AVC"
+    };
+
     private static VideoPage CreatePage(string name)
     {
-        var quality = new VideoQuality
-        {
-            Quality = 80,
-            QualityFormat = "1080P",
-            VideoCodecList = ["AVC"],
-            SelectedVideoCodec = "AVC"
-        };
+        var quality = CreateFullHdQuality();
         return new VideoPage
         {
             Order = 1,
