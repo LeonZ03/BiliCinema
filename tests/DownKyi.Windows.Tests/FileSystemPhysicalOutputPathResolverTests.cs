@@ -1,4 +1,5 @@
 using DownKyi.Infrastructure.Downloads;
+using DownKyi.TestInfrastructure;
 
 namespace DownKyi.Windows.Tests;
 
@@ -164,34 +165,8 @@ public sealed class FileSystemPhysicalOutputPathResolverTests : IDisposable
 
     private async Task CreateJunctionAsync(string alias, string target)
     {
-        Directory.CreateDirectory(Path.GetDirectoryName(alias)!);
-        var startInfo = new System.Diagnostics.ProcessStartInfo
-        {
-            FileName = "cmd.exe",
-            UseShellExecute = false,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            CreateNoWindow = true
-        };
-        startInfo.ArgumentList.Add("/d");
-        startInfo.ArgumentList.Add("/c");
-        startInfo.ArgumentList.Add("mklink");
-        startInfo.ArgumentList.Add("/J");
-        startInfo.ArgumentList.Add(alias);
-        startInfo.ArgumentList.Add(target);
-
-        using var process = System.Diagnostics.Process.Start(startInfo)
-            ?? throw new InvalidOperationException("Failed to start the junction helper.");
-        var stdout = process.StandardOutput.ReadToEndAsync(TestContext.Current.CancellationToken);
-        var stderr = process.StandardError.ReadToEndAsync(TestContext.Current.CancellationToken);
-        await process.WaitForExitAsync(TestContext.Current.CancellationToken).ConfigureAwait(false);
-        await stdout.ConfigureAwait(false);
-        var error = await stderr.ConfigureAwait(false);
-        if (process.ExitCode != 0)
-        {
-            throw new IOException($"Failed to create the test junction: {error}");
-        }
-
+        await TestDirectoryLink.CreateJunctionAsync(alias, target, TestContext.Current.CancellationToken)
+            .ConfigureAwait(true);
         _aliases.Add(alias);
     }
 

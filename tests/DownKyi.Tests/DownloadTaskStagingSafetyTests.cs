@@ -1,6 +1,7 @@
 using DownKyi.Application.Downloads;
 using DownKyi.Domain.Downloads;
 using DownKyi.Services.Download;
+using DownKyi.TestInfrastructure;
 using Microsoft.Extensions.Logging.Abstractions;
 
 namespace DownKyi.Tests;
@@ -79,44 +80,45 @@ public sealed class DownloadTaskStagingSafetyTests : IDisposable
     }
 
     [Fact]
-    public void TaskCleanupDoesNotFollowDirectorySymlinkInsideStaging()
+    public async Task TaskCleanupDoesNotFollowDirectorySymlinkInsideStaging()
     {
         var outputBase = Path.Combine(_directory, "output");
         var outside = Path.Combine(_directory, "outside-user-directory");
         Directory.CreateDirectory(outside);
         var sentinel = Path.Combine(outside, "DO-NOT-DELETE.txt");
-        File.WriteAllBytes(sentinel, [91, 0, 255, 17]);
+        await File.WriteAllBytesAsync(sentinel, [91, 0, 255, 17], TestContext.Current.CancellationToken);
         var taskId = new DownloadTaskId("linked-child");
         var staging = new DownloadTaskStaging(NullLogger<DownloadTaskStaging>.Instance);
         var taskDirectory = staging.GetDirectory(taskId, outputBase, Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(taskDirectory);
-        Directory.CreateSymbolicLink(Path.Combine(taskDirectory, "link"), outside);
+        using var link = await TestDirectoryLink.CreateAsync(
+            Path.Combine(taskDirectory, "link"), outside, TestContext.Current.CancellationToken);
 
         staging.CleanupTask(taskId);
 
-        Assert.Equal(new byte[] { 91, 0, 255, 17 }, File.ReadAllBytes(sentinel));
+        Assert.Equal(new byte[] { 91, 0, 255, 17 }, await File.ReadAllBytesAsync(sentinel, TestContext.Current.CancellationToken));
         staging.CleanupCurrentSession();
     }
 
     [Fact]
-    public void TaskCleanupRefusesRedirectedStagingDirectory()
+    public async Task TaskCleanupRefusesRedirectedStagingDirectory()
     {
         var outputBase = Path.Combine(_directory, "output");
         var outside = Path.Combine(_directory, "outside-user-directory");
         Directory.CreateDirectory(outside);
         var sentinel = Path.Combine(outside, "DO-NOT-DELETE.txt");
-        File.WriteAllBytes(sentinel, [91, 0, 255, 17]);
+        await File.WriteAllBytesAsync(sentinel, [91, 0, 255, 17], TestContext.Current.CancellationToken);
         var taskId = new DownloadTaskId("linked-staging");
         var staging = new DownloadTaskStaging(NullLogger<DownloadTaskStaging>.Instance);
         var taskDirectory = staging.GetDirectory(taskId, outputBase, Guid.NewGuid().ToString("N"));
         Directory.Delete(taskDirectory);
-        Directory.CreateSymbolicLink(taskDirectory, outside);
+        using var link = await TestDirectoryLink.CreateAsync(taskDirectory, outside, TestContext.Current.CancellationToken);
 
         staging.CleanupTask(taskId);
 
-        Assert.Equal(new byte[] { 91, 0, 255, 17 }, File.ReadAllBytes(sentinel));
+        Assert.Equal(new byte[] { 91, 0, 255, 17 }, await File.ReadAllBytesAsync(sentinel, TestContext.Current.CancellationToken));
         staging.CleanupCurrentSession();
-        Assert.Equal(new byte[] { 91, 0, 255, 17 }, File.ReadAllBytes(sentinel));
+        Assert.Equal(new byte[] { 91, 0, 255, 17 }, await File.ReadAllBytesAsync(sentinel, TestContext.Current.CancellationToken));
     }
 
     private static DownloadTask CreateTask(

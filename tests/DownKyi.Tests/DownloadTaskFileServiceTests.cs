@@ -4,6 +4,7 @@ using DownKyi.Infrastructure.Downloads;
 using DownKyi.Infrastructure.Time;
 using DownKyi.Models;
 using DownKyi.Services.Download;
+using DownKyi.TestInfrastructure;
 using DownKyi.ViewModels.DownloadManager;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -204,7 +205,8 @@ public sealed class DownloadTaskFileServiceTests : IDisposable
         var sentinel = Path.Combine(outside, "sentinel.mp4");
         await File.WriteAllBytesAsync(sentinel, [91, 0, 255, 17],
             TestContext.Current.CancellationToken);
-        Directory.CreateSymbolicLink(Path.Combine(stagingRoot, task.Output.StagingToken), outside);
+        using var link = await TestDirectoryLink.CreateAsync(Path.Combine(stagingRoot, task.Output.StagingToken), outside,
+            TestContext.Current.CancellationToken);
         var downloadBase = new DownloadBase { Id = taskId.Value, FilePath = outputBase };
         var item = new DownloadingItem
         {
