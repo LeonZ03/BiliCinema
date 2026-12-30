@@ -30,6 +30,13 @@ internal sealed class DownloadPlaybackResolver
         CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(context);
+        return DownloadApiRequest.ReadAsync(() => ResolveOnceAsync(context, cancellationToken), cancellationToken);
+    }
+
+    private Task<PlayUrl?> ResolveOnceAsync(
+        DownloadExecutionContext context,
+        CancellationToken cancellationToken)
+    {
         var input = context.Input;
         var media = input.Metadata.Media;
         return input.StreamType switch

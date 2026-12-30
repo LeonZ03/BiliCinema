@@ -108,6 +108,11 @@ internal sealed class DownloadArtifactsStage : IDownloadPipelineStage
                 : await _artifactWriter.DownloadSubtitleAsync(
                     context.TaskId, input.Metadata, context.WorkingBasePath,
                     input.RequestedContent, cancellationToken).ConfigureAwait(true);
+            if (!subtitleResult.IsSuccess && context.NeedsMedia && IsOptionalSubtitleFailure(subtitleResult.Error))
+            {
+                subtitleResult = OperationResult.Success(DownloadArtifactWriteResult.NotAvailable());
+            }
+
             if (!subtitleResult.TryGetValue(out var subtitles))
             {
                 return StageFailure(subtitleResult.Error);
@@ -171,6 +176,14 @@ internal sealed class DownloadArtifactsStage : IDownloadPipelineStage
 
         context.EnsureActive(cancellationToken);
         return DownloadStageResult.Success(Name);
+    }
+
+    private static bool IsOptionalSubtitleFailure(OperationError? error)
+    {
+        return error?.Code is "download.artifact.subtitle.http"
+            or "download.artifact.subtitle.timeout"
+            or "download.artifact.subtitle.service"
+            or "download.artifact.subtitle.parse";
     }
 
     private async Task<OperationResult<DownloadArtifactWriteResult>> ProduceAndPublishAsync(

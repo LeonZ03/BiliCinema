@@ -9,6 +9,7 @@ using System.Threading.Tasks;
 using System.Xml;
 using DownKyi.Application.Bilibili;
 using DownKyi.Application.Diagnostics;
+using DownKyi.Core.BiliApi;
 using DownKyi.Core.BiliApi.Models.Json;
 using DownKyi.Core.BiliApi.Sign;
 using DownKyi.Core.BiliApi.VideoStream;
@@ -261,36 +262,42 @@ internal sealed partial class DownloadArtifactWriter
         IReadOnlyList<SubRipText> subRipTexts;
         try
         {
-            subRipTexts = await WbiRequestExecutor.ExecuteAsync(
-                _wbiKeyProvider,
-                (keys, unixTimeSeconds) => _client.GetSubtitleAsync(
-                    keys,
-                    unixTimeSeconds,
-                    metadata.Media.Avid,
-                    metadata.Media.Bvid,
-                    metadata.Media.Cid,
-                    e => parseFailure ??= e,
-                    cancellationToken,
-                    content.SelectedSubtitleTrackIds is { } selectedIds ? selectedIds : null),
-                TimeProvider.System,
+            subRipTexts = await GetSubtitlesWithRetryAsync(
+                metadata,
+                content,
+                e => parseFailure ??= e,
                 cancellationToken).ConfigureAwait(false);
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
             throw;
         }
+        catch (Exception e) when (e is OperationCanceledException or TimeoutException)
+        {
+            _logger.LogWarningMessage("Subtitle request timed out after bounded retries.", e);
+            return ArtifactFailure(
+                "download.artifact.subtitle.timeout",
+                "The requested subtitles could not be downloaded because the request timed out.");
+        }
         catch (HttpRequestException e)
         {
-            _logger.LogErrorMessage("Subtitle download failed.", e);
+            _logger.LogWarningMessage("Subtitle download failed after bounded retries.", e);
             return ArtifactFailure(
                 "download.artifact.subtitle.http",
                 "The requested subtitles could not be downloaded.");
         }
+        catch (BilibiliApiResponseException e)
+        {
+            _logger.LogWarningMessage("Subtitle service returned an error after bounded retries.", e);
+            return ArtifactFailure(
+                "download.artifact.subtitle.service",
+                "The subtitle service could not provide the requested subtitles.");
+        }
         catch (IOException e)
         {
-            _logger.LogErrorMessage("Subtitle response could not be read.", e);
+            _logger.LogWarningMessage("Subtitle response could not be read after bounded retries.", e);
             return ArtifactFailure(
-                "download.artifact.subtitle.io",
+                "download.artifact.subtitle.http",
                 "The requested subtitle response could not be read.");
         }
 
@@ -389,6 +396,27 @@ internal sealed partial class DownloadArtifactWriter
         }
 
         return OperationResult.Success(DownloadArtifactWriteResult.Created(srtFiles));
+    }
+
+    private Task<IReadOnlyList<SubRipText>> GetSubtitlesWithRetryAsync(
+        DownloadTaskMetadata metadata,
+        DownloadContentSelection content,
+        Action<Exception> onParseFailure,
+        CancellationToken cancellationToken)
+    {
+        return DownloadApiRequest.ReadAsync(() => WbiRequestExecutor.ExecuteAsync(
+            _wbiKeyProvider,
+            (keys, unixTimeSeconds) => _client.GetSubtitleAsync(
+                keys,
+                unixTimeSeconds,
+                metadata.Media.Avid,
+                metadata.Media.Bvid,
+                metadata.Media.Cid,
+                onParseFailure,
+                cancellationToken,
+                content.SelectedSubtitleTrackIds is { } selectedIds ? selectedIds : null),
+            TimeProvider.System,
+            cancellationToken), cancellationToken);
     }
 
     public async Task<OperationResult<DownloadArtifactWriteResult>> GenerateNfoFileAsync(

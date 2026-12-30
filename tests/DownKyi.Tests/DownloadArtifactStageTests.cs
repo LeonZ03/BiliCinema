@@ -836,6 +836,78 @@ public sealed class DownloadArtifactStageTests
     }
 
     [Fact]
+    public async Task SubtitleTimeoutIsRetriedAndSkippedForMediaDownload()
+    {
+        var requests = 0;
+        var client = new TestBilibiliApiClient
+        {
+            GetStringAsyncHandler = (_, _) =>
+            {
+                requests++;
+                return Task.FromException<string>(new TaskCanceledException("subtitle timeout"));
+            }
+        };
+        using var context = await ArtifactTestContext.CreateAsync(
+            client,
+            subtitle: true,
+            media: true).ConfigureAwait(true);
+
+        var result = await context.Stage.ExecuteAsync(
+            context.Execution,
+            TestContext.Current.CancellationToken).ConfigureAwait(true);
+
+        Assert.True(result.IsSuccess, result.Error?.Message);
+        Assert.Equal(3, requests);
+        Assert.Empty(Assert.IsAssignableFrom<IReadOnlyList<string>>(context.Execution.SubtitleFiles));
+    }
+
+    [Fact]
+    public async Task SubtitleTimeoutStillFailsSubtitleOnlyDownload()
+    {
+        var requests = 0;
+        var client = new TestBilibiliApiClient
+        {
+            GetStringAsyncHandler = (_, _) =>
+            {
+                requests++;
+                return Task.FromException<string>(new TaskCanceledException("subtitle timeout"));
+            }
+        };
+        using var context = await ArtifactTestContext.CreateAsync(client, subtitle: true)
+            .ConfigureAwait(true);
+
+        var result = await context.Stage.ExecuteAsync(
+            context.Execution,
+            TestContext.Current.CancellationToken).ConfigureAwait(true);
+
+        Assert.False(result.IsSuccess);
+        Assert.Equal("download.artifact.subtitle.timeout", result.Error?.Code);
+        Assert.Equal(3, requests);
+    }
+
+    [Fact]
+    public async Task SubtitleRequestCancellationIsNotSkippedForMediaDownload()
+    {
+        using var cancellation = new CancellationTokenSource();
+        var client = new TestBilibiliApiClient
+        {
+            GetStringAsyncHandler = async (_, _) =>
+            {
+                await cancellation.CancelAsync().ConfigureAwait(true);
+                throw new TaskCanceledException("caller canceled");
+            }
+        };
+        using var context = await ArtifactTestContext.CreateAsync(
+            client,
+            subtitle: true,
+            media: true).ConfigureAwait(true);
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => context.Stage.ExecuteAsync(
+            context.Execution,
+            cancellation.Token));
+    }
+
+    [Fact]
     public async Task SelectedDefaultSubtitleIsCopiedToTheDefaultArtifact()
     {
         var client = new TestBilibiliApiClient
@@ -1315,6 +1387,7 @@ public sealed class DownloadArtifactStageTests
             IBilibiliApiClient client,
             bool cover = false,
             bool subtitle = false,
+            bool media = false,
             bool danmaku = false,
             bool generateMetadata = false,
             bool useMissingOutputDirectory = false,
@@ -1376,6 +1449,8 @@ public sealed class DownloadArtifactStageTests
             };
             downloadBase.NeedDownloadContent = DownloadContentSelection.None with
             {
+                Audio = media,
+                Video = media,
                 Cover = cover,
                 Subtitle = subtitle,
                 Danmaku = danmaku,
