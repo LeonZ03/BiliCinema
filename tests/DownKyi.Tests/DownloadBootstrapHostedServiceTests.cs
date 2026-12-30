@@ -279,6 +279,32 @@ public sealed class DownloadBootstrapHostedServiceTests
     }
 
     [Fact]
+    public async Task RepairDoesNotAutoStartTheQueueOrLoadUnrelatedTasks()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "repair-input");
+        var selected = CreateTask("selected", Path.Combine(root, "episode"));
+        var other = CreateTask("other", Path.Combine(root + "-other", "episode"));
+        var taskStore = new EmptyDownloadTaskStore([selected, other]);
+        var history = DownloadHistoryService.CreateForSharedStore(taskStore);
+        var clock = new FixedClock();
+        using var tasks = new DownloadTaskApplicationService(taskStore, history, clock);
+        using var store = new DownloadTaskProjectionStore(tasks, history, clock);
+        using var runtime = new RecordingDownloadRuntime();
+        var list = new DownloadListState();
+        using var service = new DownloadBootstrapHostedService(
+            list, store, new DownloadTaskStateWriter(tasks), new RecordingRuntimeFactory(runtime),
+            new DownloadTaskQueueGateway(), new ImmediateUiDispatcher(),
+            NullLogger<DownloadBootstrapHostedService>.Instance,
+            repair: new DownloadRepairRequest("av1", root));
+
+        await service.StartAsync(TestContext.Current.CancellationToken);
+        Assert.Equal(selected.Id.Value, Assert.Single(list.Downloading).DownloadBase.Id);
+        Assert.Empty(runtime.Enqueued);
+        Assert.False(store.TryGetSnapshot(other.Id, out _));
+        await service.StopAsync(TestContext.Current.CancellationToken);
+    }
+
+    [Fact]
     public async Task StartupQueuesPersistedAndInterruptedTasksWithoutUiPolling()
     {
         var directory = Path.Combine(

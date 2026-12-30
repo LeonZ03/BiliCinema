@@ -94,6 +94,22 @@ public sealed class FfmpegProcessor : IFfmpegMediaMuxer, IFfmpegMediaStreamValid
             .ConfigureAwait(false);
     }
 
+    public async Task<FfmpegMediaVerificationResult> VerifyMediaAsync(
+        string mediaFile,
+        TimeSpan expectedDuration,
+        bool requireAudio,
+        bool requireVideo,
+        CancellationToken cancellationToken = default)
+    {
+        using var slot = await _operationGate.EnterAsync(cancellationToken).ConfigureAwait(false);
+        return await _mediaValidator.VerifyAsync(
+            mediaFile,
+            expectedDuration,
+            requireAudio,
+            requireVideo,
+            cancellationToken).ConfigureAwait(false);
+    }
+
     public async Task<FfmpegOperationResult> ConcatDurlVideosAsync(
         VideoApplicationSettings videoSettings,
         IReadOnlyList<FfmpegConcatSegment> segments,

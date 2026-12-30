@@ -18,6 +18,7 @@ using DownKyi.Desktop.Composition;
 using DownKyi.Infrastructure.Logging;
 using DownKyi.Models;
 using DownKyi.Platform;
+using DownKyi.Services.Download;
 using DownKyi.Views;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -28,6 +29,7 @@ namespace DownKyi;
 internal partial class App : Avalonia.Application, IAsyncDisposable
 {
     internal static bool WatchMode { get; set; }
+    internal static DownloadRepairRequest? RepairRequest { get; set; }
     private readonly object _disposeSync = new();
     private Task? _disposeTask;
 
@@ -51,6 +53,11 @@ internal partial class App : Avalonia.Application, IAsyncDisposable
                 WatchMode ? "BiliCinema" : AppConstant.RepoName,
                 out _processInstanceGuard))
         {
+            if (RepairRequest != null)
+            {
+                Environment.Exit(3);
+            }
+
             Environment.Exit(0);
         }
 #endif
@@ -85,6 +92,15 @@ internal partial class App : Avalonia.Application, IAsyncDisposable
         {
             _applicationLifecycle = host.Services.GetRequiredService<AvaloniaApplicationLifecycle>();
             _applicationLifecycle.AttachHost(host);
+            if (RepairRequest != null)
+            {
+                desktop.ShutdownMode = ShutdownMode.OnExplicitShutdown;
+                base.OnFrameworkInitializationCompleted();
+                Dispatcher.UIThread.Post(() => ObserveBackgroundTask(
+                    RunRepairAsync(host, desktop, RepairRequest), "Background download repair failed."));
+                return;
+            }
+
             var watchImageLoader = host.Services.GetRequiredService<IAsyncImageLoader>();
             ImageLoader.AsyncImageLoader = watchImageLoader;
             ImageBrushLoader.AsyncImageLoader = watchImageLoader;
@@ -205,6 +221,10 @@ internal partial class App : Avalonia.Application, IAsyncDisposable
             if (WatchMode)
             {
                 services.AddDownKyiWatch(_loggerFactory, _logProvider);
+                if (RepairRequest != null)
+                {
+                    services.AddSingleton(RepairRequest);
+                }
             }
             else
             {
@@ -247,6 +267,37 @@ internal partial class App : Avalonia.Application, IAsyncDisposable
         if (e.ExceptionObject is Exception exception)
         {
             _logger?.LogCriticalMessage("Unhandled application exception.", exception);
+        }
+    }
+
+    private async Task RunRepairAsync(
+        IHost host, IClassicDesktopStyleApplicationLifetime desktop, DownloadRepairRequest request)
+    {
+        var exitCode = 1;
+        try
+        {
+            var token = host.Services.GetRequiredService<ApplicationCancellation>().ShutdownToken;
+            await host.StartAsync(token).ConfigureAwait(true);
+            var service = host.Services.GetRequiredService<IDownloadRepairService>();
+            var result = await service.RunAsync(request, token).ConfigureAwait(true);
+            exitCode = result.Complete ? 0 : 1;
+        }
+        catch (Exception error) when (error is not OutOfMemoryException
+            and not StackOverflowException and not AccessViolationException)
+        {
+            _logger?.LogErrorMessage($"Background download repair failed; type={error.GetType().Name}.");
+        }
+        finally
+        {
+            try
+            {
+                await _applicationLifecycle!.RequestShutdownAsync(CancellationToken.None).ConfigureAwait(true);
+            }
+            finally
+            {
+                Environment.ExitCode = exitCode;
+                desktop.Shutdown(exitCode);
+            }
         }
     }
 

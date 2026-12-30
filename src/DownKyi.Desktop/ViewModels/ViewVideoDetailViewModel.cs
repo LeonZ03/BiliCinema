@@ -41,6 +41,7 @@ internal sealed class ViewVideoDetailViewModel : ViewModelBase
         ISettingsStore settingsStore,
         IVideoDetailWorkflowCoordinator workflow,
         IVideoDetailDownloadCoordinator downloadCoordinator,
+        IDownloadRepairService repair,
         DownloadListState downloadLists,
         ILogger<ViewVideoDetailViewModel> logger)
         : base(desktopInteractions)
@@ -52,6 +53,9 @@ internal sealed class ViewVideoDetailViewModel : ViewModelBase
         _downloadLists = downloadLists ?? throw new ArgumentNullException(nameof(downloadLists));
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         var operationCommandGate = new DownKyiAsyncCommandGate();
+        ArgumentNullException.ThrowIfNull(repair);
+        RepairDownloadCommand = new DownKyiAsyncDelegateCommand(
+            () => repair.PickAndRepairAsync(_workflow.CurrentInput), _logger, () => !UiState.IsBusy);
         UiState.DownloadManage = CreateDownloadManageIcon();
         BackSpaceCommand = new RelayCommand(ExecuteBackSpace);
         DownloadManagerCommand = new RelayCommand(ExecuteDownloadManagerCommand);
@@ -92,6 +96,7 @@ internal sealed class ViewVideoDetailViewModel : ViewModelBase
     public DownKyiAsyncDelegateCommand<object> ParseCommand { get; }
     public DownKyiAsyncDelegateCommand ParseAllVideoCommand { get; }
     public DownKyiAsyncDelegateCommand AddToDownloadCommand { get; }
+    public DownKyiAsyncDelegateCommand RepairDownloadCommand { get; }
 
     private void OnIsBusyChanged()
     {
@@ -99,6 +104,7 @@ internal sealed class ViewVideoDetailViewModel : ViewModelBase
         ParseCommand.NotifyCanExecuteChanged();
         ParseAllVideoCommand.NotifyCanExecuteChanged();
         AddToDownloadCommand.NotifyCanExecuteChanged();
+        RepairDownloadCommand.NotifyCanExecuteChanged();
     }
 
     protected internal override void ExecuteBackSpace()

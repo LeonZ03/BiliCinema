@@ -32,6 +32,7 @@ public sealed class VideoDetailCommandStateTests
             settings,
             workflow,
             new VideoDetailDownloadCoordinatorStub(),
+            new RepairStub(),
             new DownloadListState(),
             NullLogger<ViewVideoDetailViewModel>.Instance);
         var commands = new[]
@@ -39,6 +40,7 @@ public sealed class VideoDetailCommandStateTests
             viewModel.InputCommand,
             viewModel.ParseCommand,
             viewModel.ParseAllVideoCommand,
+            viewModel.RepairDownloadCommand,
             viewModel.AddToDownloadCommand
         };
         var invalidationCounts = commands.ToDictionary(command => command, _ => 0);
@@ -82,6 +84,7 @@ public sealed class VideoDetailCommandStateTests
             settings,
             workflow,
             new VideoDetailDownloadCoordinatorStub(),
+            new RepairStub(),
             new DownloadListState(),
             NullLogger<ViewVideoDetailViewModel>.Instance);
         var view = new VideoDetailActionsView { DataContext = viewModel };
@@ -95,9 +98,10 @@ public sealed class VideoDetailCommandStateTests
                 .GetVisualDescendants()
                 .OfType<Button>()
                 .Where(button => ReferenceEquals(button.Command, viewModel.ParseAllVideoCommand)
+                    || ReferenceEquals(button.Command, viewModel.RepairDownloadCommand)
                     || ReferenceEquals(button.Command, viewModel.AddToDownloadCommand))
                 .ToArray();
-            Assert.Equal(2, buttons.Length);
+            Assert.Equal(3, buttons.Length);
 
             viewModel.UiState.DisplayState = VideoDetailDisplayState.Busy;
             window.UpdateLayout();
@@ -133,6 +137,7 @@ public sealed class VideoDetailCommandStateTests
             settings,
             workflow,
             downloadCoordinator,
+            new RepairStub(),
             new DownloadListState(),
             NullLogger<ViewVideoDetailViewModel>.Instance);
         var page = new DownKyi.Presentation.VideoPage
@@ -208,6 +213,7 @@ public sealed class VideoDetailCommandStateTests
                 settings,
                 workflow,
                 new VideoDetailDownloadCoordinatorStub(),
+                new RepairStub(),
                 new DownloadListState(),
                 NullLogger<ViewVideoDetailViewModel>.Instance);
             var completion = WaitUntilExecutableAfterDisabled(viewModel.ParseAllVideoCommand);
@@ -247,6 +253,7 @@ public sealed class VideoDetailCommandStateTests
             settings,
             workflow,
             downloadCoordinator,
+            new RepairStub(),
             new DownloadListState(),
             NullLogger<ViewVideoDetailViewModel>.Instance);
         viewModel.UiState.VideoInfoView = new DownKyi.Presentation.VideoInfoView();
@@ -293,6 +300,7 @@ public sealed class VideoDetailCommandStateTests
             settings,
             workflow,
             downloadCoordinator,
+            new RepairStub(),
             new DownloadListState(),
             NullLogger<ViewVideoDetailViewModel>.Instance);
         viewModel.UiState.VideoInfoView = new DownKyi.Presentation.VideoInfoView();
@@ -335,6 +343,7 @@ public sealed class VideoDetailCommandStateTests
             settings,
             workflow,
             new VideoDetailDownloadCoordinatorStub(),
+            new RepairStub(),
             new DownloadListState(),
             NullLogger<ViewVideoDetailViewModel>.Instance);
         var completion = WaitUntilExecutableAfterDisabled(viewModel.ParseAllVideoCommand);
@@ -389,6 +398,7 @@ public sealed class VideoDetailCommandStateTests
             settings,
             workflow,
             downloadCoordinator,
+            new RepairStub(),
             new DownloadListState(),
             NullLogger<ViewVideoDetailViewModel>.Instance);
         var completion = WaitUntilExecutableAfterDisabled(viewModel.InputCommand);
@@ -472,6 +482,7 @@ public sealed class VideoDetailCommandStateTests
             settings,
             workflow,
             new VideoDetailDownloadCoordinatorStub(),
+            new RepairStub(),
             new DownloadListState(),
             NullLogger<ViewVideoDetailViewModel>.Instance);
         var completion = WaitUntilExecutableAfterDisabled(viewModel.InputCommand);
@@ -663,6 +674,14 @@ public sealed class VideoDetailCommandStateTests
         public void Dispose()
         {
         }
+    }
+
+    private sealed class RepairStub : IDownloadRepairService
+    {
+        public Task PickAndRepairAsync(string source) => throw new NotSupportedException();
+
+        public Task<DownloadRepairResult> RunAsync(DownloadRepairRequest request, CancellationToken token) =>
+            throw new NotSupportedException();
     }
 
     private sealed class VideoDetailDownloadCoordinatorStub : IVideoDetailDownloadCoordinator

@@ -120,6 +120,96 @@ public sealed class FfmpegMediaValidatorTests : IDisposable
         Assert.Equal(expectedOperations, runner.Operations);
     }
 
+    [Fact]
+    public async Task VerifyChecksDurationAndSparseSamplesForEveryRequiredStream()
+    {
+        var runner = new VerificationProcessRunner(
+            """{"streams":[{"codec_type":"video"},{"codec_type":"audio"}],"format":{"duration":"100.5"}}""");
+        var validator = new FfmpegMediaValidator(runner);
+
+        var result = await validator.VerifyAsync(
+            _mediaFile,
+            TimeSpan.FromSeconds(100),
+            requireAudio: true,
+            requireVideo: true,
+            TestContext.Current.CancellationToken);
+
+        Assert.Equal(FfmpegMediaVerificationStatus.Valid, result.Status);
+        Assert.Equal(TimeSpan.FromSeconds(100.5), result.ActualDuration);
+        Assert.Equal(7, runner.Operations.Count);
+        Assert.Equal(3, runner.Operations.Count(operation => operation == "verify-audio-sample"));
+        Assert.Equal(3, runner.Operations.Count(operation => operation == "verify-video-sample"));
+        Assert.Contains(TimeSpan.FromSeconds(99.5), runner.SamplePositions);
+    }
+
+    [Fact]
+    public async Task VerifyClassifiesMissingRequiredStreamAndDurationMismatchAsCorrupt()
+    {
+        var missingStreamRunner = new VerificationProcessRunner(
+            """{"streams":[{"codec_type":"video"}],"format":{"duration":"100"}}""");
+        var missingStream = await new FfmpegMediaValidator(missingStreamRunner).VerifyAsync(
+            _mediaFile, TimeSpan.FromSeconds(100), true, true,
+            TestContext.Current.CancellationToken);
+        Assert.Equal(FfmpegMediaVerificationStatus.Corrupt, missingStream.Status);
+        Assert.Single(missingStreamRunner.Operations);
+
+        var durationRunner = new VerificationProcessRunner(
+            """{"streams":[{"codec_type":"video"}],"format":{"duration":"90"}}""");
+        var durationMismatch = await new FfmpegMediaValidator(durationRunner).VerifyAsync(
+            _mediaFile, TimeSpan.FromSeconds(100), false, true,
+            TestContext.Current.CancellationToken);
+        Assert.Equal(FfmpegMediaVerificationStatus.Corrupt, durationMismatch.Status);
+        Assert.Single(durationRunner.Operations);
+    }
+
+    [Fact]
+    public async Task VerifyClassifiesUnavailableOrTimedOutToolsAsIndeterminate()
+    {
+        var unavailableRunner = new VerificationProcessRunner(string.Empty)
+        {
+            ProbeResult = new FfmpegProcessResult(false, -1, string.Empty, "", false, ProcessStarted: false)
+        };
+        var unavailable = await new FfmpegMediaValidator(unavailableRunner).VerifyAsync(
+            _mediaFile, TimeSpan.FromSeconds(10), false, true,
+            TestContext.Current.CancellationToken);
+        Assert.Equal(FfmpegMediaVerificationStatus.Indeterminate, unavailable.Status);
+
+        var timeoutRunner = new VerificationProcessRunner(string.Empty)
+        {
+            ProbeResult = FfmpegProcessResult.Timeout(string.Empty, string.Empty)
+        };
+        var timeout = await new FfmpegMediaValidator(timeoutRunner).VerifyAsync(
+            _mediaFile, TimeSpan.FromSeconds(10), false, true,
+            TestContext.Current.CancellationToken);
+        Assert.Equal(FfmpegMediaVerificationStatus.Indeterminate, timeout.Status);
+    }
+
+    [Fact]
+    public async Task VerifyReturnsMissingWithoutStartingProbe()
+    {
+        var runner = new VerificationProcessRunner(string.Empty);
+        var result = await new FfmpegMediaValidator(runner).VerifyAsync(
+            Path.Combine(Path.GetTempPath(), $"downkyi-missing-{Guid.NewGuid():N}.mp4"),
+            TimeSpan.FromSeconds(10), false, true,
+            TestContext.Current.CancellationToken);
+
+        Assert.Equal(FfmpegMediaVerificationStatus.Missing, result.Status);
+        Assert.Empty(runner.Operations);
+    }
+
+    [Fact]
+    public async Task VerifyPropagatesCancellation()
+    {
+        using var cancellation = new CancellationTokenSource();
+        var runner = new VerificationProcessRunner(string.Empty)
+        {
+            OnRun = _ => cancellation.Cancel()
+        };
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            new FfmpegMediaValidator(runner).VerifyAsync(
+                _mediaFile, TimeSpan.FromSeconds(10), false, true, cancellation.Token));
+    }
+
     public void Dispose()
     {
         File.Delete(_mediaFile);
@@ -198,6 +288,39 @@ public sealed class FfmpegMediaValidatorTests : IDisposable
                 $"out_time_us={(canDecode ? 23_220 : 0)}",
                 string.Empty,
                 false));
+        }
+    }
+
+    private sealed class VerificationProcessRunner(string probeJson) : IFfmpegProcessRunner
+    {
+        public List<string> Operations { get; } = [];
+
+        public List<TimeSpan> SamplePositions { get; } = [];
+
+        public FfmpegProcessResult? ProbeResult { get; init; }
+
+        public Action<CancellationToken>? OnRun { get; init; }
+
+        public Task<FfmpegProcessResult> RunAsync(
+            FfmpegCommand command,
+            TimeSpan timeout,
+            CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            Operations.Add(command.Operation);
+            OnRun?.Invoke(cancellationToken);
+            if (command.Operation == "probe-media")
+            {
+                return Task.FromResult(ProbeResult ??
+                    new FfmpegProcessResult(true, 0, probeJson, string.Empty, false));
+            }
+
+            var seekIndex = command.Arguments.ToList().IndexOf("-ss");
+            Assert.True(seekIndex >= 0);
+            SamplePositions.Add(TimeSpan.FromSeconds(double.Parse(
+                command.Arguments[seekIndex + 1], CultureInfo.InvariantCulture)));
+            return Task.FromResult(new FfmpegProcessResult(
+                true, 0, "out_time_us=1000000", string.Empty, false));
         }
     }
 }

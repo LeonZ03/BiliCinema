@@ -116,7 +116,7 @@ internal static class DownloadTaskDraftFactory
         return zoneList.FirstOrDefault(item => item.Id == zone.ParentId)?.Id ?? -1;
     }
 
-    private static string BuildFilePath(
+    internal static string BuildFilePath(
         string directory,
         VideoInfoView video,
         VideoSection section,

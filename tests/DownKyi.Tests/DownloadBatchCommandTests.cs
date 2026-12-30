@@ -1,4 +1,5 @@
 using DownKyi.Application.Desktop;
+using DownKyi.Domain.Downloads;
 using DownKyi.Services.Download;
 using DownKyi.ViewModels.DownloadManager;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -27,6 +28,9 @@ public sealed class DownloadBatchCommandTests
 
     private sealed class BlockingCoordinator : IDownloadManagerCoordinator
     {
+        public Task ResumeAndEnqueueAsync(DownloadTaskId taskId, CancellationToken cancellationToken) =>
+            throw new NotSupportedException();
+
         public List<string> Operations { get; } = [];
 
         public TaskCompletionSource AllowCompletion { get; } =

@@ -141,6 +141,9 @@ public sealed class DownloadFinishedHistoryLoadingTests
         DownloadListState state,
         Func<Task<IReadOnlyList<DownloadedItem>>> readHistory) : IDownloadManagerCoordinator
     {
+        public Task ResumeAndEnqueueAsync(DownloadTaskId taskId, CancellationToken cancellationToken) =>
+            throw new NotSupportedException();
+
         public int LoadCalls { get; private set; }
 
         public int HistoryReads { get; private set; }

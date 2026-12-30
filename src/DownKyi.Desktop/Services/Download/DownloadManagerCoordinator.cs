@@ -34,6 +34,8 @@ internal interface IDownloadManagerCoordinator
 
     Task ToggleAsync(DownloadingItem item, CancellationToken cancellationToken = default);
 
+    Task ResumeAndEnqueueAsync(DownloadTaskId taskId, CancellationToken cancellationToken);
+
     Task DeleteAsync(DownloadingItem item, CancellationToken cancellationToken = default);
 
     Task DeleteAllAsync(
@@ -298,7 +300,7 @@ internal sealed class DownloadManagerCoordinator : IDownloadManagerCoordinator, 
         return DownloadArtifactOpenResult.NotFound;
     }
 
-    private async Task ResumeAndEnqueueAsync(
+    public async Task ResumeAndEnqueueAsync(
         DownloadTaskId taskId,
         CancellationToken cancellationToken)
     {

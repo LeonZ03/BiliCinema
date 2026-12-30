@@ -4,6 +4,19 @@ using System.Text.Json.Serialization;
 
 namespace DownKyi.Core.FFmpeg;
 
+public enum FfmpegMediaVerificationStatus
+{
+    Valid,
+    Missing,
+    Corrupt,
+    Indeterminate
+}
+
+public sealed record FfmpegMediaVerificationResult(
+    FfmpegMediaVerificationStatus Status,
+    TimeSpan? ActualDuration,
+    string? FailureReason);
+
 internal sealed record FfmpegMediaValidationResult(
     bool IsValid,
     TimeSpan Duration,
@@ -27,6 +40,8 @@ internal sealed class FfmpegMediaValidator : IFfmpegMediaValidator
 {
     private static readonly TimeSpan ProcessTimeout = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan TailSeekSafetyOffset = TimeSpan.FromSeconds(1);
+    private static readonly TimeSpan MinimumDurationTolerance = TimeSpan.FromSeconds(2);
+    private const double RelativeDurationTolerance = 0.02;
     private readonly IFfmpegProcessRunner _processRunner;
 
     public FfmpegMediaValidator(IFfmpegProcessRunner processRunner)
@@ -113,6 +128,187 @@ internal sealed class FfmpegMediaValidator : IFfmpegMediaValidator
                 FfmpegMediaStreamKind.Video,
                 cancellationToken).ConfigureAwait(false);
     }
+
+    public async Task<FfmpegMediaVerificationResult> VerifyAsync(
+        string mediaFile,
+        TimeSpan expectedDuration,
+        bool requireAudio,
+        bool requireVideo,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(mediaFile);
+        cancellationToken.ThrowIfCancellationRequested();
+        if (expectedDuration <= TimeSpan.Zero)
+        {
+            return Result(FfmpegMediaVerificationStatus.Indeterminate, null,
+                "Expected duration is missing or invalid.");
+        }
+
+        var fileState = CheckReadableFile(mediaFile, out var fileFailure);
+        if (fileState == FfmpegMediaVerificationStatus.Missing)
+        {
+            return Result(fileState, null, fileFailure);
+        }
+
+        if (fileState == FfmpegMediaVerificationStatus.Indeterminate)
+        {
+            return Result(fileState, null, fileFailure);
+        }
+
+        var probe = await _processRunner
+            .RunAsync(FfmpegCommandFactory.BuildProbe(mediaFile), ProcessTimeout, cancellationToken)
+            .ConfigureAwait(false);
+        cancellationToken.ThrowIfCancellationRequested();
+        if (!probe.Succeeded)
+        {
+            return ClassifyProcessFailure(probe, "ffprobe could not inspect the media file.");
+        }
+
+        FfprobeDocument? document;
+        try
+        {
+            document = JsonSerializer.Deserialize(
+                probe.StandardOutput,
+                FfprobeJsonContext.Default.FfprobeDocument);
+        }
+        catch (JsonException)
+        {
+            return Result(FfmpegMediaVerificationStatus.Corrupt, null,
+                "ffprobe returned malformed media metadata.");
+        }
+
+        if (document == null)
+        {
+            return Result(FfmpegMediaVerificationStatus.Corrupt, null,
+                "ffprobe returned no media metadata.");
+        }
+
+        if ((requireAudio && !HasStream(document, "audio"))
+            || (requireVideo && !HasStream(document, "video")))
+        {
+            return Result(FfmpegMediaVerificationStatus.Corrupt, null,
+                "A required media stream is missing.");
+        }
+
+        if (!double.TryParse(document.Format?.Duration, NumberStyles.Float,
+                CultureInfo.InvariantCulture, out var seconds)
+            || !double.IsFinite(seconds) || seconds <= 0
+            || seconds > TimeSpan.MaxValue.TotalSeconds)
+        {
+            return Result(FfmpegMediaVerificationStatus.Corrupt, null,
+                "Media duration is missing or invalid.");
+        }
+
+        var actualDuration = TimeSpan.FromSeconds(seconds);
+        var tolerance = TimeSpan.FromTicks(Math.Max(
+            MinimumDurationTolerance.Ticks,
+            (long)(expectedDuration.Ticks * RelativeDurationTolerance)));
+        if ((actualDuration - expectedDuration).Duration() > tolerance)
+        {
+            return Result(FfmpegMediaVerificationStatus.Corrupt, actualDuration,
+                "Media duration differs from the expected duration.");
+        }
+
+        var samplePositions = GetSeekPositions(actualDuration).Distinct().ToArray();
+        foreach (var stream in GetRequiredStreams(requireAudio, requireVideo))
+        {
+            foreach (var position in samplePositions)
+            {
+                var decoded = await _processRunner.RunAsync(
+                    FfmpegCommandFactory.BuildSampleDecode(mediaFile, stream, position),
+                    ProcessTimeout,
+                    cancellationToken).ConfigureAwait(false);
+                cancellationToken.ThrowIfCancellationRequested();
+                if (!decoded.Succeeded)
+                {
+                    return ClassifyProcessFailure(decoded,
+                        $"The {stream} stream could not be sampled.", actualDuration);
+                }
+
+                if (!DecodedPositiveDuration(decoded.StandardOutput))
+                {
+                    return Result(FfmpegMediaVerificationStatus.Corrupt, actualDuration,
+                        $"The {stream} stream has no decodable sample.");
+                }
+            }
+        }
+
+        return Result(FfmpegMediaVerificationStatus.Valid, actualDuration, null);
+    }
+
+    private static FfmpegMediaVerificationStatus CheckReadableFile(
+        string mediaFile,
+        out string failureReason)
+    {
+        try
+        {
+            using var stream = new FileStream(mediaFile, FileMode.Open, FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete);
+            if (stream.Length == 0)
+            {
+                failureReason = "Media file is empty.";
+                return FfmpegMediaVerificationStatus.Corrupt;
+            }
+
+            failureReason = string.Empty;
+            return FfmpegMediaVerificationStatus.Valid;
+        }
+        catch (FileNotFoundException)
+        {
+            failureReason = "Media file is missing.";
+            return FfmpegMediaVerificationStatus.Missing;
+        }
+        catch (DirectoryNotFoundException)
+        {
+            failureReason = "Media file is missing.";
+            return FfmpegMediaVerificationStatus.Missing;
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException
+            or ArgumentException or NotSupportedException)
+        {
+            failureReason = "Media file cannot be read for verification.";
+            return FfmpegMediaVerificationStatus.Indeterminate;
+        }
+    }
+
+    private static FfmpegMediaVerificationResult ClassifyProcessFailure(
+        FfmpegProcessResult process,
+        string reason,
+        TimeSpan? actualDuration = null)
+    {
+        if (!process.ProcessStarted || process.TimedOut || LooksLikeAccessFailure(process.StandardError))
+        {
+            return Result(FfmpegMediaVerificationStatus.Indeterminate, actualDuration, reason);
+        }
+
+        return Result(FfmpegMediaVerificationStatus.Corrupt, actualDuration, reason);
+    }
+
+    private static bool LooksLikeAccessFailure(string error) =>
+        error.Contains("permission denied", StringComparison.OrdinalIgnoreCase)
+        || error.Contains("access is denied", StringComparison.OrdinalIgnoreCase)
+        || error.Contains("sharing violation", StringComparison.OrdinalIgnoreCase)
+        || error.Contains("resource temporarily unavailable", StringComparison.OrdinalIgnoreCase);
+
+    private static IEnumerable<FfmpegMediaStreamKind> GetRequiredStreams(
+        bool requireAudio,
+        bool requireVideo)
+    {
+        if (requireVideo)
+        {
+            yield return FfmpegMediaStreamKind.Video;
+        }
+
+        if (requireAudio)
+        {
+            yield return FfmpegMediaStreamKind.Audio;
+        }
+    }
+
+    private static FfmpegMediaVerificationResult Result(
+        FfmpegMediaVerificationStatus status,
+        TimeSpan? actualDuration,
+        string? reason) => new(status, actualDuration, reason);
 
     internal static IReadOnlyList<TimeSpan> GetSeekPositions(TimeSpan expectedDuration)
     {

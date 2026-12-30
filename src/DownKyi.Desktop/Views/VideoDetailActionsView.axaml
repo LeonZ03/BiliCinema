@@ -11,7 +11,7 @@
             BorderBrush="{DynamicResource BrushBorderSubtle}"
             BorderThickness="1"
             CornerRadius="{DynamicResource DownKyiRadiusMedium}">
-        <Grid ColumnDefinitions="Auto,Auto,32,*,Auto,Auto">
+        <Grid ColumnDefinitions="Auto,Auto,12,*,Auto,Auto,Auto">
             <CheckBox
                 Grid.Column="0"
                 VerticalAlignment="Center"
@@ -30,8 +30,8 @@
                 Theme="{StaticResource BtnBorderStyle}"
                 Foreground="{DynamicResource BrushTextPrimary}" />
             <Grid Grid.Column="3"
-                  Width="260"
-                  HorizontalAlignment="Center"
+                  MaxWidth="260"
+                  HorizontalAlignment="Stretch"
                   ColumnDefinitions="Auto,*">
                 <Label
                     Grid.Column="0"
@@ -62,6 +62,17 @@
                 Foreground="{DynamicResource BrushTextPrimary}" />
             <Button
                 Grid.Column="5"
+                MinWidth="78"
+                Margin="8,0,0,0"
+                VerticalAlignment="Center"
+                Command="{Binding RepairDownloadCommand}"
+                Content="后台补集"
+                ToolTip.Tip="选择原保存目录，核对并补齐本视频全部分 P 的最高可用画质、音频和可用字幕"
+                FontSize="12"
+                Theme="{StaticResource BtnBorderStyle}"
+                Foreground="{DynamicResource BrushTextPrimary}" />
+            <Button
+                Grid.Column="6"
                 MinWidth="96"
                 Margin="8,0,0,0"
                 VerticalAlignment="Center"

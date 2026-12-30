@@ -25,6 +25,7 @@ internal sealed class DownloadBootstrapHostedService : IHostedService, IDisposab
     private readonly ILogger<DownloadBootstrapHostedService> _logger;
     private readonly DownloadTaskStaging? _staging;
     private readonly DownloadTaskFileService? _fileService;
+    private readonly DownloadRepairRequest? _repair;
     private IDownloadRuntime? _downloadRuntime;
     private bool _disposed;
 
@@ -37,7 +38,8 @@ internal sealed class DownloadBootstrapHostedService : IHostedService, IDisposab
         IUiDispatcher uiDispatcher,
         ILogger<DownloadBootstrapHostedService> logger,
         DownloadTaskStaging? staging = null,
-        DownloadTaskFileService? fileService = null)
+        DownloadTaskFileService? fileService = null,
+        DownloadRepairRequest? repair = null)
     {
         _downloadLists = downloadLists ?? throw new ArgumentNullException(nameof(downloadLists));
         _projectionStore = projectionStore
@@ -50,10 +52,16 @@ internal sealed class DownloadBootstrapHostedService : IHostedService, IDisposab
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         _staging = staging;
         _fileService = fileService;
+        _repair = repair;
     }
 
     public async Task StartAsync(CancellationToken cancellationToken)
     {
+        if (_repair?.VerifyOnly == true)
+        {
+            return;
+        }
+
         IReadOnlyList<DownloadTask> startupTasks = [];
         try
         {
@@ -197,7 +205,7 @@ internal sealed class DownloadBootstrapHostedService : IHostedService, IDisposab
     private async Task<DownloadStartupState> LoadStartupStateAsync(CancellationToken cancellationToken)
     {
         var downloadingState = await _projectionStore
-            .GetDownloadingStateAsync(cancellationToken)
+            .GetDownloadingStateAsync(_repair, cancellationToken)
             .ConfigureAwait(false);
         return new DownloadStartupState(
             downloadingState.Tasks,
@@ -229,7 +237,8 @@ internal sealed class DownloadBootstrapHostedService : IHostedService, IDisposab
                     .ConfigureAwait(false);
             }
 
-            if (task.Phase == DownloadPhase.Queued)
+            // In a windowless repair, only the verified missing pages are dispatched.
+            if (_repair == null && task.Phase == DownloadPhase.Queued)
             {
                 await runtime.EnqueueAsync(taskId, cancellationToken).ConfigureAwait(false);
             }

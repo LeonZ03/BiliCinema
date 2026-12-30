@@ -13,6 +13,36 @@ public sealed class VideoPagePlaybackMapperTests : IDisposable
         Guid.NewGuid().ToString("N"));
 
     [Fact]
+    public void RepairSelectsHighestReturnedQualityAndAudioWithoutChangingThePreferences()
+    {
+        Directory.CreateDirectory(_directory);
+        using var store = new SettingsStore(Path.Combine(_directory, "settings.json"));
+        var original = store.Current;
+        var page = new VideoPage();
+        var stream = new PlayUrl
+        {
+            Dash = new PlayUrlDash
+            {
+                Video = [new PlayUrlDashVideo { Id = 64, CodecId = 7 }, new PlayUrlDashVideo { Id = 112, CodecId = 7 }],
+                Audio = [new PlayUrlDashVideo { Id = 30216 }, new PlayUrlDashVideo { Id = 30280 }]
+            },
+            SupportFormats =
+            [
+                new PlayUrlSupportFormat { Quality = 64, NewDescription = "720P" },
+                new PlayUrlSupportFormat { Quality = 112, NewDescription = "1080P 高码率" }
+            ]
+        };
+
+        VideoPagePlaybackMapper.ApplyPlayUrl(stream, page, original, highestAvailable: true);
+
+        Assert.Equal(112, page.VideoQuality.Quality);
+        Assert.Equal("H.264/AVC", page.VideoQuality.SelectedVideoCodec);
+        Assert.Equal(DownKyi.Core.BiliApi.BiliUtils.PlaybackQualityCatalog.GetAudioQualities()
+            .Single(item => item.Id == 30280).Name, page.AudioQualityFormat);
+        Assert.Equal(original, store.Current);
+    }
+
+    [Fact]
     public void ApplyPlayUrlFallsBackToHevcWhenAvcIsUnavailableAtHighestQuality()
     {
         Directory.CreateDirectory(_directory);

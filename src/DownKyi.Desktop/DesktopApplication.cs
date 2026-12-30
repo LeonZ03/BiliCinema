@@ -3,6 +3,7 @@ using System.Runtime.Versioning;
 using System.Threading;
 using Avalonia;
 using DownKyi.Platform;
+using DownKyi.Services.Download;
 
 namespace DownKyi.Desktop;
 
@@ -13,6 +14,13 @@ public static class DesktopApplication
         ArgumentNullException.ThrowIfNull(args);
         if (await ProcessRestartLauncher.RunHelperIfRequestedAsync(args).ConfigureAwait(false))
         {
+            return;
+        }
+
+        App.RepairRequest = DownloadRepairRequest.Parse(args);
+        if (args is [DownloadRepairRequest.Command, ..] && App.RepairRequest == null)
+        {
+            Environment.ExitCode = 2;
             return;
         }
 

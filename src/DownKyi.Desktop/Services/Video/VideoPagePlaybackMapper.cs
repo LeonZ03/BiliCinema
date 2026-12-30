@@ -7,6 +7,7 @@ using DownKyi.Core.BiliApi.VideoStream.Models;
 using DownKyi.Core.Settings;
 using DownKyi.Core.Utils;
 using DownKyi.Presentation;
+using DownKyi.Services.Download;
 
 namespace DownKyi.Services.Video;
 
@@ -17,7 +18,8 @@ internal static class VideoPagePlaybackMapper
     /// </summary>
     /// <param name="playUrl"></param>
     /// <param name="page"></param>
-    internal static void ApplyPlayUrl(PlayUrl? playUrl, VideoPage page, ApplicationSettings settings)
+    internal static void ApplyPlayUrl(PlayUrl? playUrl, VideoPage page, ApplicationSettings settings,
+        bool highestAvailable = false)
     {
         ArgumentNullException.ThrowIfNull(settings);
         if (playUrl == null)
@@ -35,7 +37,12 @@ internal static class VideoPagePlaybackMapper
         var defaultAudioQuality = settings.Video.AudioQuality;
 
         // 未登录时，最高仅720P
-        if (userInfo.Mid == -1)
+        if (highestAvailable)
+        {
+            defaultQuality = int.MaxValue;
+            defaultAudioQuality = int.MaxValue;
+        }
+        else if (userInfo.Mid == -1)
         {
             if (defaultQuality > 64)
             {
@@ -44,7 +51,7 @@ internal static class VideoPagePlaybackMapper
         }
 
         // 非大会员账户登录时，如果设置的画质高于1080P，则这里限制为1080P
-        if (!userInfo.IsVip)
+        if (!highestAvailable && !userInfo.IsVip)
         {
             if (defaultQuality > 80)
             {
@@ -73,10 +80,12 @@ internal static class VideoPagePlaybackMapper
             }
 
             // 画质 & 视频编码
-            page.VideoQualityList = GetVideoQualityList(playUrl, userInfo, defaultQuality, videoCodecs);
+            page.VideoQualityList = GetVideoQualityList(playUrl, userInfo, defaultQuality, videoCodecs, highestAvailable);
             if (page.VideoQualityList.Count > 0)
             {
-                page.VideoQuality = page.VideoQualityList[0];
+                page.VideoQuality = highestAvailable
+                    ? page.VideoQualityList.MaxBy(item => item.Quality)
+                    : page.VideoQualityList[0];
             }
 
             // 时长
@@ -145,12 +154,10 @@ internal static class VideoPagePlaybackMapper
             }
         }
 
-        if (audioQualities[4].Id <= defaultAudioQuality - 1000 && playUrl.Dash.Flac != null)
+        if (audioQualities[4].Id <= defaultAudioQuality - 1000 &&
+            DownloadAudioSelection.HasMediaAddress(playUrl.Dash.Flac?.Audio))
         {
-            if (playUrl.Dash.Flac.Audio != null)
-            {
-                ListHelper.AddUnique(audioQualityFormatList, audioQualities[4].Name);
-            }
+            ListHelper.AddUnique(audioQualityFormatList, audioQualities[4].Name);
         }
 
         foreach (var item in audioQualities)
@@ -174,7 +181,8 @@ internal static class VideoPagePlaybackMapper
     /// <param name="userInfo"></param>
     /// <param name="videoCodecs"></param>
     /// <returns></returns>
-    private static List<VideoQuality> GetVideoQualityList(PlayUrl playUrl, UserApplicationSettings userInfo, int defaultQuality, int videoCodecs)
+    private static List<VideoQuality> GetVideoQualityList(PlayUrl playUrl, UserApplicationSettings userInfo,
+        int defaultQuality, int videoCodecs, bool highestAvailable)
     {
         var videoQualityList = new List<VideoQuality>();
         var codeIds = PlaybackQualityCatalog.GetCodecIds();
@@ -193,7 +201,7 @@ internal static class VideoPagePlaybackMapper
             }
 
             // 非大会员账户登录时
-            if (!userInfo.IsVip)
+            if (!highestAvailable && !userInfo.IsVip)
             {
                 // 如果画质为720P60，跳过
                 if (video.Id == 74)

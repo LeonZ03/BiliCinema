@@ -36,6 +36,7 @@ internal sealed class DownloadRuntimeFactory : IDownloadRuntimeFactory
     private readonly ILoggerFactory _loggerFactory;
     private readonly IBilibiliApiClient _client;
     private readonly DownloadTaskStaging? _staging;
+    private readonly DownloadRepairRequest? _repair;
 
     public DownloadRuntimeFactory(
         DownloadListState downloadLists,
@@ -53,7 +54,8 @@ internal sealed class DownloadRuntimeFactory : IDownloadRuntimeFactory
         AriaServer ariaServer,
         ILoggerFactory loggerFactory,
         IBilibiliApiClient client,
-        DownloadTaskStaging? staging = null)
+        DownloadTaskStaging? staging = null,
+        DownloadRepairRequest? repair = null)
     {
         _downloadLists = downloadLists ?? throw new ArgumentNullException(nameof(downloadLists));
         _projectionStore = projectionStore
@@ -73,6 +75,7 @@ internal sealed class DownloadRuntimeFactory : IDownloadRuntimeFactory
         _loggerFactory = loggerFactory ?? throw new ArgumentNullException(nameof(loggerFactory));
         _client = client ?? throw new ArgumentNullException(nameof(client));
         _staging = staging;
+        _repair = repair;
     }
 
     public IDownloadRuntime? Create()
@@ -112,7 +115,8 @@ internal sealed class DownloadRuntimeFactory : IDownloadRuntimeFactory
             _client);
         var shutdownRecovery = new DownloadTaskShutdownRecovery(
             _tasks,
-            _stateWriter);
+            _stateWriter,
+            _repair);
         var presenter = new DownloadActivityPresenter(_projectionStore, _stateWriter);
         var contextFactory = new DownloadExecutionContextFactory(
             _projectionStore,

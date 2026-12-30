@@ -36,7 +36,7 @@ internal static class DownloadAudioSelection
                HasMediaAddress(dash?.Flac?.Audio);
     }
 
-    private static bool HasMediaAddress(PlayUrlDashVideo? media)
+    internal static bool HasMediaAddress(PlayUrlDashVideo? media)
     {
         return media != null &&
                (!string.IsNullOrWhiteSpace(media.BaseAddress) ||

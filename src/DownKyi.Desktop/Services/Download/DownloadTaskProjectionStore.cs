@@ -64,10 +64,19 @@ internal sealed class DownloadTaskProjectionStore : IDisposable
         ThrowStoreFailure(result.Error?.Message);
     }
 
-    public async Task<DownloadTaskProjectionStartupState> GetDownloadingStateAsync(
+    public Task<DownloadTaskProjectionStartupState> GetDownloadingStateAsync(
         CancellationToken cancellationToken = default)
+        => GetDownloadingStateAsync(null, cancellationToken);
+
+    public async Task<DownloadTaskProjectionStartupState> GetDownloadingStateAsync(
+        DownloadRepairRequest? repair, CancellationToken cancellationToken)
     {
         var tasks = await _tasks.GetUnfinishedAsync(cancellationToken).ConfigureAwait(true);
+        if (repair != null)
+        {
+            tasks = tasks.Where(repair.Includes).ToArray();
+        }
+
         return new DownloadTaskProjectionStartupState(
             tasks,
             tasks.Select(CreateDownloadingProjection).ToArray());
@@ -183,6 +192,34 @@ internal sealed class DownloadTaskProjectionStore : IDisposable
         finally
         {
             _tasks.TaskChanged -= OnTaskChanged;
+        }
+    }
+
+    public async Task WaitForSettlementAsync(DownloadTaskId taskId, CancellationToken cancellationToken)
+    {
+        var settled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        static bool IsRunning(DownloadTask? task) =>
+            task?.Phase is DownloadPhase.Queued or DownloadPhase.Downloading or DownloadPhase.Pausing;
+
+        void OnChange(object? sender, DownloadTaskChangedEventArgs args)
+        {
+            if (args.TaskId == taskId && !IsRunning(args.Snapshot))
+            {
+                settled.TrySetResult();
+            }
+        }
+
+        _tasks.TaskChanged += OnChange;
+        try
+        {
+            if (TryGetSnapshot(taskId, out var task) && IsRunning(task))
+            {
+                await settled.Task.WaitAsync(cancellationToken).ConfigureAwait(true);
+            }
+        }
+        finally
+        {
+            _tasks.TaskChanged -= OnChange;
         }
     }
 
