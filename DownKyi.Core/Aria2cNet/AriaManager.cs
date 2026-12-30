@@ -76,9 +76,7 @@ public class AriaManager
             {
                 if (status?.Error is { } rpcError)
                 {
-                    var errorCode = rpcError.Message.Contains(
-                        "is not found",
-                        StringComparison.OrdinalIgnoreCase)
+                    var errorCode = rpcError.IsMissingGid(gid)
                         ? "not-found"
                         : $"rpc-{rpcError.Code}";
                     return new AriaDownloadStatus(

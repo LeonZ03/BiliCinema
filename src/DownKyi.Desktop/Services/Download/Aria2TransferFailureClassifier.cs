@@ -8,6 +8,13 @@ internal static class Aria2TransferFailureClassifier
         string? errorCode,
         string? errorMessage)
     {
+        if (string.Equals(errorCode, "not-found", StringComparison.Ordinal))
+        {
+            // The GID can disappear between the initial status check and a later poll.
+            // Its absence says nothing about the media URL or the partial file.
+            return Failed(DownloadTransferFailureKind.TransientRpc, errorCode);
+        }
+
         if (string.Equals(errorCode, "33", StringComparison.Ordinal))
         {
             return DownloadTransferResult.Failed(
@@ -61,6 +68,14 @@ internal static class Aria2TransferFailureClassifier
                 "download.transfer.credentialed-redirect");
         }
 
+        if (string.Equals(errorCode, "1", StringComparison.Ordinal) &&
+            string.Equals(errorMessage?.Trim(), "Got EOF from the server.", StringComparison.Ordinal))
+        {
+            return Failed(
+                DownloadTransferFailureKind.TransientNetwork,
+                errorCode);
+        }
+
         if (ContainsHttpStatus(errorMessage, "403") ||
             ContainsHttpStatus(errorMessage, "404"))
         {
@@ -98,8 +113,6 @@ internal static class Aria2TransferFailureClassifier
                 Failed(DownloadTransferFailureKind.InvalidMedia, errorCode),
             "9" or "13" or "14" or "15" or "16" or "17" or "18" =>
                 Failed(DownloadTransferFailureKind.Disk, errorCode),
-            "not-found" =>
-                Failed(DownloadTransferFailureKind.ExpiredAddress, errorCode),
             _ => Failed(DownloadTransferFailureKind.Permanent, errorCode)
         };
     }

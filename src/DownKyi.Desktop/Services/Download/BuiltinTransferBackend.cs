@@ -120,7 +120,7 @@ internal sealed class BuiltinTransferBackend : ITransferBackend
             if (resolution.ErrorCode != null)
             {
                 return DownloadTransferResult.Failed(
-                    DownloadTransferFailureKind.CandidateRejected,
+                    resolution.FailureKind ?? DownloadTransferFailureKind.CandidateRejected,
                     resolution.ErrorCode);
             }
 

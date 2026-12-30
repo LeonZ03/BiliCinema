@@ -22,6 +22,7 @@ namespace DownKyi.Services.Download;
 internal sealed class Aria2RuntimeLifecycle : IDisposable
 {
     internal const string SecureRedirectFeature = "downkyi-secure-redirect-v2";
+    internal const string WebSocketFeature = "WebSocket";
 
     private readonly AriaClient _ariaClient;
     private readonly AriaServer _ariaServer;
@@ -38,6 +39,7 @@ internal sealed class Aria2RuntimeLifecycle : IDisposable
     private IAria2NotificationSocket? _notificationSocket;
     private Task _notificationTask = Task.CompletedTask;
     private bool _notificationConnected;
+    private bool _supportsWebSocketNotifications;
 
     public Aria2RuntimeLifecycle(
         NetworkApplicationSettings networkSettings,
@@ -75,7 +77,10 @@ internal sealed class Aria2RuntimeLifecycle : IDisposable
         if (_ownsAriaServer)
         {
             await StartOwnedServerAsync(cancellationToken).ConfigureAwait(true);
-            await StartNotificationListenerAsync(cancellationToken).ConfigureAwait(true);
+            if (_supportsWebSocketNotifications)
+            {
+                await StartNotificationListenerAsync(cancellationToken).ConfigureAwait(true);
+            }
         }
         else
         {
@@ -168,6 +173,7 @@ internal sealed class Aria2RuntimeLifecycle : IDisposable
                 if (version is { Result: { } versionResult })
                 {
                     EnsureSecureRedirectFeature(versionResult.EnabledFeatures);
+                    _supportsWebSocketNotifications = HasWebSocketFeature(versionResult.EnabledFeatures);
                     _ariaServer.ReleaseStartupSecrets();
                     return;
                 }
@@ -492,6 +498,12 @@ internal sealed class Aria2RuntimeLifecycle : IDisposable
                 $"'{SecureRedirectFeature}' capability. Standard aria2 and Motrix do not " +
                 "provide this DownKyi-specific redirect protection.");
         }
+    }
+
+    internal static bool HasWebSocketFeature(IReadOnlyList<string> features)
+    {
+        ArgumentNullException.ThrowIfNull(features);
+        return features.Contains(WebSocketFeature, StringComparer.OrdinalIgnoreCase);
     }
 
     private async Task CloseOwnedServerAsync(CancellationToken cancellationToken)

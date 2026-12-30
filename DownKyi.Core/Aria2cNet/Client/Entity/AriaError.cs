@@ -13,6 +13,9 @@ public class AriaError
 
     [JsonProperty("message")] public string Message { get; set; } = string.Empty;
 
+    public bool IsMissingGid(string gid) =>
+        Code == 1 && string.Equals(Message, $"GID {gid} is not found", StringComparison.OrdinalIgnoreCase);
+
     public override string ToString()
     {
         return JsonConvert.SerializeObject(this);

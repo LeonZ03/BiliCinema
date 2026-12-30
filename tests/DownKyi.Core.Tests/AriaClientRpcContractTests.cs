@@ -141,6 +141,88 @@ public sealed class AriaClientRpcContractTests
         Assert.Equal(1, requestCount);
     }
 
+    [Theory]
+    [InlineData("force-remove")]
+    [InlineData("remove-result")]
+    [InlineData("tell-status")]
+    public async Task RpcClientAcceptsMatchingHttp400JsonRpcError(string operation)
+    {
+        string? requestId = null;
+        var client = new AriaClient(
+            "https://aria-contract.example",
+            35076,
+            "contract-token",
+            (_, payload) =>
+            {
+                requestId = JObject.Parse(payload)["id"]?.Value<string>();
+                var response = new JObject
+                {
+                    ["id"] = requestId,
+                    ["jsonrpc"] = "2.0",
+                    ["error"] = new JObject
+                    {
+                        ["code"] = 1,
+                        ["message"] = "GID stale-gid is not found"
+                    }
+                };
+                return Task.FromResult<string?>(AriaRpcHttpTransport.ReadErrorResponse(payload, response.ToString()));
+            });
+
+        var error = operation switch
+        {
+            "force-remove" => (await client.ForceRemoveAsync("stale-gid", TestContext.Current.CancellationToken)).Error,
+            "remove-result" => (await client.RemoveDownloadResultAsync("stale-gid", TestContext.Current.CancellationToken)).Error,
+            "tell-status" => (await client.TellStatus("stale-gid", TestContext.Current.CancellationToken)).Error,
+            _ => throw new ArgumentOutOfRangeException(nameof(operation), operation, null)
+        };
+
+        Assert.False(string.IsNullOrWhiteSpace(requestId));
+        Assert.Equal(1, error?.Code);
+        Assert.Equal("GID stale-gid is not found", error?.Message);
+    }
+
+    [Theory]
+    [InlineData("wrong-id")]
+    [InlineData("success-body")]
+    [InlineData("error-and-result")]
+    public async Task RpcClientRejectsInvalidHttp400Bodies(string malformedCase)
+    {
+        var client = new AriaClient(
+            "https://aria-contract.example",
+            35076,
+            "contract-token",
+            (_, payload) =>
+            {
+                var id = JObject.Parse(payload)["id"]?.Value<string>() ?? string.Empty;
+                var response = new JObject
+                {
+                    ["id"] = malformedCase == "wrong-id" ? "unrelated" : id,
+                    ["jsonrpc"] = "2.0"
+                };
+                if (malformedCase != "success-body")
+                {
+                    response["error"] = new JObject
+                    {
+                        ["code"] = 1,
+                        ["message"] = "GID stale-gid is not found"
+                    };
+                }
+
+                if (malformedCase == "error-and-result")
+                {
+                    response["result"] = "misleading-success";
+                }
+
+                return Task.FromResult<string?>(AriaRpcHttpTransport.ReadErrorResponse(payload, response.ToString()));
+            });
+
+        var exception = await Assert.ThrowsAsync<HttpRequestException>(() =>
+            client.ForceRemoveAsync("stale-gid", TestContext.Current.CancellationToken));
+
+        Assert.Contains("invalid HTTP 400 response", exception.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("stale-gid", exception.Message, StringComparison.Ordinal);
+    }
+
     private static IReadOnlyList<RpcContractCase> CreateCases()
     {
         var sendOption = new AriaSendOption();

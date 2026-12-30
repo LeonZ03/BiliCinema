@@ -344,14 +344,20 @@ public sealed partial class DownloadTaskApplicationService : IDownloadTaskApplic
         CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(progress);
-        return MutateAsync(taskId, (task, now) => task.UpdateProgressAndTransfer(
-            progress,
-            CopyTransfer(
-                task.Transfer,
-                maximumBytesPerSecond: Math.Max(
-                    task.Transfer.MaximumBytesPerSecond,
-                    progress.BytesPerSecond)),
-            now), cancellationToken);
+        // A transfer's final progress flush can arrive after interruption recovery or failure.
+        // Test the current phase inside the mutation gate, including on optimistic retries.
+        return MutateAsync(
+            taskId,
+            static task => task.Phase is DownloadPhase.Downloading or DownloadPhase.Pausing,
+            (task, now) => task.UpdateProgressAndTransfer(
+                progress,
+                CopyTransfer(
+                    task.Transfer,
+                    maximumBytesPerSecond: Math.Max(
+                        task.Transfer.MaximumBytesPerSecond,
+                        progress.BytesPerSecond)),
+                now),
+            cancellationToken);
     }
 
     public Task<OperationResult<DownloadTask>> UpdateOutputFileSizeAsync(

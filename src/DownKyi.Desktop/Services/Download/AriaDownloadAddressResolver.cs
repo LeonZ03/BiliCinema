@@ -104,7 +104,36 @@ internal sealed class AriaDownloadAddressResolver : IDisposable
             catch (HttpRequestException exception) when (
                 TlsFailureClassifier.TryClassify(exception, out var tlsErrorCode))
             {
+                // Reject this endpoint without transferring credentials to it. A backup
+                // must independently pass the same HTTPS checks before it can be used.
                 return AriaDownloadAddressResolution.Rejected(tlsErrorCode);
+            }
+            catch (HttpRequestException exception) when (
+                exception.HttpRequestError == HttpRequestError.SecureConnectionError ||
+                TlsFailureClassifier.IsTlsHandshakeFailure(exception.Message))
+            {
+                return AriaDownloadAddressResolution.Rejected(
+                    "download.transfer.tls.handshake",
+                    DownloadTransferFailureKind.Tls);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception error) when (error is OperationCanceledException or TimeoutException)
+            {
+                return AriaDownloadAddressResolution.Transient(
+                    "download.transfer.address-probe-timeout");
+            }
+            catch (HttpRequestException)
+            {
+                return AriaDownloadAddressResolution.Transient(
+                    "download.transfer.address-probe-network");
+            }
+            catch (IOException)
+            {
+                return AriaDownloadAddressResolution.Transient(
+                    "download.transfer.address-probe-network");
             }
 
             using (response)
@@ -217,7 +246,8 @@ internal sealed class AriaDownloadAddressResolver : IDisposable
 internal sealed record AriaDownloadAddressResolution(
     Uri? Address,
     AriaTaskHeaders? Headers,
-    string? ErrorCode)
+    string? ErrorCode,
+    DownloadTransferFailureKind? FailureKind = null)
 {
     public static AriaDownloadAddressResolution Accepted(
         string address,
@@ -227,6 +257,11 @@ internal sealed record AriaDownloadAddressResolution(
     public static AriaDownloadAddressResolution Redirect(Uri address) =>
         new(address, Headers: null, ErrorCode: null);
 
-    public static AriaDownloadAddressResolution Rejected(string errorCode) =>
-        new(Address: null, Headers: null, errorCode);
+    public static AriaDownloadAddressResolution Rejected(
+        string errorCode,
+        DownloadTransferFailureKind? failureKind = null) =>
+        new(Address: null, Headers: null, errorCode, failureKind);
+
+    public static AriaDownloadAddressResolution Transient(string errorCode) =>
+        new(Address: null, Headers: null, errorCode, DownloadTransferFailureKind.TransientNetwork);
 }

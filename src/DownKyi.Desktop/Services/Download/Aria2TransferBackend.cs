@@ -115,7 +115,7 @@ internal sealed partial class Aria2TransferBackend : ITransferBackend
                 _logger.LogWarningMessage(
                     $"aria2 download address was rejected; code={preparation.ErrorCode}");
                 return DownloadTransferResult.Failed(
-                    DownloadTransferFailureKind.CandidateRejected,
+                    preparation.FailureKind ?? DownloadTransferFailureKind.CandidateRejected,
                     preparation.ErrorCode);
             }
 
@@ -131,6 +131,18 @@ internal sealed partial class Aria2TransferBackend : ITransferBackend
                 DownloadTransferFailureKind.Tls,
                 tlsErrorCode);
         }
+        catch (OperationCanceledException) when (request.CancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (OperationCanceledException exception)
+        {
+            _logger.LogWarningMessage(
+                $"aria2 RPC transport timed out; type={exception.GetType().Name}");
+            return DownloadTransferResult.Failed(
+                DownloadTransferFailureKind.TransientRpc,
+                "download.transfer.aria2-rpc-timeout");
+        }
         catch (Exception exception) when (exception is HttpRequestException
             or IOException
             or TimeoutException)
@@ -138,7 +150,7 @@ internal sealed partial class Aria2TransferBackend : ITransferBackend
             _logger.LogWarningMessage(
                 $"aria2 RPC transport failed; type={exception.GetType().Name}");
             return DownloadTransferResult.Failed(
-                DownloadTransferFailureKind.TransientNetwork,
+                DownloadTransferFailureKind.TransientRpc,
                 "download.transfer.aria2-rpc");
         }
         catch (Newtonsoft.Json.JsonException exception)
@@ -216,7 +228,7 @@ internal sealed partial class Aria2TransferBackend : ITransferBackend
             _logger.LogWarningMessage(
                 $"aria2 RPC polling failed; type={exception.GetType().Name}");
             return DownloadTransferResult.Failed(
-                DownloadTransferFailureKind.TransientNetwork,
+                DownloadTransferFailureKind.TransientRpc,
                 "download.transfer.aria2-rpc");
         }
         catch (Newtonsoft.Json.JsonException exception)
@@ -475,7 +487,7 @@ internal sealed partial class Aria2TransferBackend : ITransferBackend
                 exception,
                 pauseConfirmed: false);
             return DownloadTransferResult.Failed(
-                DownloadTransferFailureKind.TransientNetwork,
+                DownloadTransferFailureKind.TransientRpc,
                 "download.transfer.aria2-rpc");
         }
 
@@ -485,7 +497,7 @@ internal sealed partial class Aria2TransferBackend : ITransferBackend
                 "aria2 pause remains unconfirmed; " +
                 $"trigger={triggerLayer}; layer=status-rpc; state=missing.");
             return DownloadTransferResult.Failed(
-                DownloadTransferFailureKind.TransientNetwork,
+                DownloadTransferFailureKind.TransientRpc,
                 "download.transfer.aria2-rpc");
         }
 
@@ -510,7 +522,7 @@ internal sealed partial class Aria2TransferBackend : ITransferBackend
             "aria2 pause remains unconfirmed; " +
             $"trigger={triggerLayer}; layer=status-rpc; state={state}.");
         return DownloadTransferResult.Failed(
-            DownloadTransferFailureKind.TransientNetwork,
+            DownloadTransferFailureKind.TransientRpc,
             "download.transfer.aria2-rpc");
     }
 
@@ -610,20 +622,6 @@ internal sealed partial class Aria2TransferBackend : ITransferBackend
     private async Task<AriaTaskPreparation> EnsureAriaTaskAsync(
         DownloadTransferRequest request)
     {
-        var resolution = await _addressResolver.ResolveAsync(
-            request.Urls[0],
-            _networkSettings.UserAgent,
-            LoginHelper.GetLoginInfoCookiesString(),
-            request.CancellationToken).ConfigureAwait(true);
-        if (resolution.ErrorCode != null)
-        {
-            return AriaTaskPreparation.Rejected(resolution.ErrorCode);
-        }
-
-        var resolvedAddress = resolution.Address
-            ?? throw new InvalidOperationException("The accepted aria2 address is missing.");
-        var taskHeaders = resolution.Headers
-            ?? throw new InvalidOperationException("The accepted aria2 task headers are missing.");
         var gid = string.IsNullOrWhiteSpace(request.BackendIdentity)
             ? null
             : request.BackendIdentity;
@@ -635,7 +633,7 @@ internal sealed partial class Aria2TransferBackend : ITransferBackend
                 .ConfigureAwait(true);
             if (status is not { Result: { } statusResult })
             {
-                if (IsNotFound(status.Error))
+                if (status.Error?.IsMissingGid(gid) == true)
                 {
                     gid = null;
                     await request.SetBackendIdentityAsync(
@@ -653,6 +651,28 @@ internal sealed partial class Aria2TransferBackend : ITransferBackend
                 existingStatus = statusResult.Status;
             }
         }
+
+        if (gid != null && !string.Equals(existingStatus, "paused", StringComparison.Ordinal))
+        {
+            return AriaTaskPreparation.Ready(gid);
+        }
+
+        var resolution = await _addressResolver.ResolveAsync(
+            request.Urls[0],
+            _networkSettings.UserAgent,
+            LoginHelper.GetLoginInfoCookiesString(),
+            request.CancellationToken).ConfigureAwait(true);
+        if (resolution.ErrorCode != null)
+        {
+            return AriaTaskPreparation.Rejected(
+                resolution.ErrorCode,
+                resolution.FailureKind);
+        }
+
+        var resolvedAddress = resolution.Address
+            ?? throw new InvalidOperationException("The accepted aria2 address is missing.");
+        var taskHeaders = resolution.Headers
+            ?? throw new InvalidOperationException("The accepted aria2 task headers are missing.");
 
         if (gid == null)
         {
@@ -679,9 +699,30 @@ internal sealed partial class Aria2TransferBackend : ITransferBackend
                 option.HttpsProxy = _httpsProxyAddress.AbsoluteUri;
             }
 
-            var added = await _ariaClient.AddUriAsync(
-                [resolvedAddress.AbsoluteUri],
-                option).ConfigureAwait(true);
+            request.CancellationToken.ThrowIfCancellationRequested();
+            AriaAddUri added;
+            try
+            {
+                added = await _ariaClient.AddUriAsync(
+                    [resolvedAddress.AbsoluteUri],
+                    option).ConfigureAwait(true);
+            }
+            catch (OperationCanceledException) when (request.CancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception exception) when (exception is HttpRequestException
+                or IOException
+                or OperationCanceledException
+                or TimeoutException)
+            {
+                _logger.LogWarningMessage(
+                    $"aria2 addUri outcome is unknown; type={exception.GetType().Name}.");
+                return AriaTaskPreparation.Rejected(
+                    "download.transfer.aria2-add-outcome-unknown",
+                    DownloadTransferFailureKind.Permanent);
+            }
+
             if (added is not { Result: { } addedGid } ||
                 string.IsNullOrWhiteSpace(addedGid))
             {
@@ -690,7 +731,7 @@ internal sealed partial class Aria2TransferBackend : ITransferBackend
             }
 
             gid = addedGid;
-            await request.SetBackendIdentityAsync(gid, request.CancellationToken).ConfigureAwait(true);
+            await request.SetBackendIdentityAsync(gid, CancellationToken.None).ConfigureAwait(true);
         }
         else if (string.Equals(existingStatus, "paused", StringComparison.Ordinal))
         {
@@ -740,13 +781,6 @@ internal sealed partial class Aria2TransferBackend : ITransferBackend
             throw new InvalidOperationException(
                 "aria2 rejected the unpause request.");
         }
-    }
-
-    private static bool IsNotFound(AriaError? error)
-    {
-        return error?.Message.Contains(
-            "is not found",
-            StringComparison.OrdinalIgnoreCase) == true;
     }
 
     private static Uri? ResolveHttpsProxyAddress(NetworkApplicationSettings settings)
@@ -818,9 +852,15 @@ internal sealed partial class Aria2TransferBackend : ITransferBackend
     }
 }
 
-internal sealed record AriaTaskPreparation(string? Gid, string? ErrorCode)
+internal sealed record AriaTaskPreparation(
+    string? Gid,
+    string? ErrorCode,
+    DownloadTransferFailureKind? FailureKind = null)
 {
     public static AriaTaskPreparation Ready(string gid) => new(gid, ErrorCode: null);
 
-    public static AriaTaskPreparation Rejected(string errorCode) => new(Gid: null, errorCode);
+    public static AriaTaskPreparation Rejected(
+        string errorCode,
+        DownloadTransferFailureKind? failureKind = null) =>
+        new(Gid: null, errorCode, failureKind);
 }

@@ -66,6 +66,186 @@ public sealed class Aria2FinalValidationTests
     }
 
     [Fact]
+    public async Task StaleRpcIdentityIsClearedAndReplacedOnceWithoutSwitchingMediaSource()
+    {
+        var directory = CreateTemporaryDirectory();
+        var target = Path.Combine(directory, "media.tmp");
+        var calls = new List<string>();
+        var identities = new List<string?>();
+        try
+        {
+            await File.WriteAllBytesAsync(target, [0, 1, 2, 3], TestContext.Current.CancellationToken);
+            var result = await TransferCompletedAriaTaskAsync(
+                directory, target, request => calls.Add(request["method"]!.Value<string>()!),
+                identities: identities);
+            Assert.Equal(DownloadTransferOutcome.Succeeded, result.Outcome);
+            Assert.Equal(["aria2.tellStatus", "aria2.addUri", "aria2.tellStatus"], calls);
+            Assert.Equal([null, "test-gid"], identities);
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task ExistingAriaIdentityIsCheckedBeforeAddressProbe()
+    {
+        var directory = CreateTemporaryDirectory();
+        var target = Path.Combine(directory, "media.tmp");
+        await File.WriteAllBytesAsync(
+            target,
+            [0, 1, 2, 3],
+            TestContext.Current.CancellationToken).ConfigureAwait(true);
+        var rpcMethods = new List<string>();
+        var client = new AriaClient(
+            "http://localhost",
+            6800,
+            "test-token",
+            (_, payload, cancellationToken) =>
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var method = JObject.Parse(payload)["method"]?.Value<string>()
+                    ?? throw new InvalidOperationException("The aria2 method is missing.");
+                rpcMethods.Add(method);
+                return Task.FromResult<string?>(JsonConvert.SerializeObject(new
+                {
+                    jsonrpc = "2.0",
+                    id = "test",
+                    result = JObject.FromObject(new
+                    {
+                        status = "complete",
+                        totalLength = "4",
+                        completedLength = "4",
+                        downloadSpeed = "0",
+                        files = new[] { new { path = target } }
+                    })
+                }));
+            });
+        using var settings = new TestSettingsStore();
+        using var probeHandler = new RecordingProbeHandler((_, _) =>
+            throw new HttpRequestException("probe must not be called for a known gid"));
+        using var resolver = AriaDownloadAddressResolver.CreateForTest(probeHandler);
+        using var backend = new Aria2TransferBackend(
+            settings.Store.Current.Network,
+            client,
+            new AriaRuntimeClientRegistry(),
+            new DownloadDiagnosticLogger(NullLogger<DownloadDiagnosticLogger>.Instance),
+            new AriaServer(NullLoggerFactory.Instance),
+            NullLoggerFactory.Instance,
+            NullLogger<Aria2TransferBackend>.Instance,
+            ownsAriaServer: false,
+            localEndpoint: null);
+        ReplaceAddressResolverForTest(backend, resolver);
+
+        try
+        {
+            var result = await backend.TransferAsync(new DownloadTransferRequest(
+                new DownloadTaskId("known-gid"),
+                BackendIdentity: "persisted-gid",
+                Urls: ["https://download.example/media"],
+                Directory: directory,
+                FileName: Path.GetFileName(target),
+                ExpectedBytes: 4,
+                EnsureActive: static () => { },
+                IsPauseRequested: static () => false,
+                WaitForPauseRequestedAsync: static token =>
+                    Task.Delay(Timeout.InfiniteTimeSpan, token),
+                PublishProgress: static _ => { },
+                PersistProgressAsync: static (_, _) => Task.CompletedTask,
+                SetBackendIdentityAsync: static (_, _) => Task.CompletedTask,
+                CancellationToken: TestContext.Current.CancellationToken,
+                StagingDirectory: directory)).ConfigureAwait(true);
+
+            Assert.Equal(DownloadTransferOutcome.Succeeded, result.Outcome);
+            Assert.Empty(probeHandler.RequestedAddresses);
+            Assert.Equal(["aria2.tellStatus", "aria2.tellStatus"], rpcMethods);
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task AddUriTransportFailureFailsWithoutBlindResubmission()
+    {
+        var directory = CreateTemporaryDirectory();
+        var addUriCalls = 0;
+        var identityUpdates = new List<string?>();
+        var client = new AriaClient(
+            "http://localhost",
+            6800,
+            "test-token",
+            (_, payload, cancellationToken) =>
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (JObject.Parse(payload)["method"]?.Value<string>() == "aria2.addUri")
+                {
+                    addUriCalls++;
+                    throw new HttpRequestException("RPC connection ended without a response.");
+                }
+
+                throw new InvalidOperationException("Unexpected aria2 RPC method.");
+            });
+        using var settings = new TestSettingsStore();
+        using var probe = new AcceptingHttpMessageHandler();
+        using var resolver = AriaDownloadAddressResolver.CreateForTest(probe);
+        using var backend = new Aria2TransferBackend(
+            settings.Store.Current.Network,
+            client,
+            new AriaRuntimeClientRegistry(),
+            new DownloadDiagnosticLogger(NullLogger<DownloadDiagnosticLogger>.Instance),
+            new AriaServer(NullLoggerFactory.Instance),
+            NullLoggerFactory.Instance,
+            NullLogger<Aria2TransferBackend>.Instance,
+            ownsAriaServer: false,
+            localEndpoint: null);
+        ReplaceAddressResolverForTest(backend, resolver);
+
+        try
+        {
+            var result = await new DownloadTransferCoordinator(
+                backend,
+                new DownloadRetryPolicy(maximumAttempts: 5, baseDelay: TimeSpan.Zero),
+                TimeProvider.System,
+                NullLogger<DownloadTransferCoordinator>.Instance).TransferAsync(
+                new DownloadTransferRequest(
+                    new DownloadTaskId("uncertain-add"),
+                    BackendIdentity: null,
+                    Urls: ["https://download.example/media", "https://backup.example/media"],
+                    Directory: directory,
+                    FileName: "media.tmp",
+                    ExpectedBytes: 0,
+                    EnsureActive: static () => { },
+                    IsPauseRequested: static () => false,
+                    WaitForPauseRequestedAsync: static token =>
+                        Task.Delay(Timeout.InfiniteTimeSpan, token),
+                    PublishProgress: static _ => { },
+                    PersistProgressAsync: static (_, _) => Task.CompletedTask,
+                    SetBackendIdentityAsync: (value, _) =>
+                    {
+                        identityUpdates.Add(value);
+                        return Task.CompletedTask;
+                    },
+                    CancellationToken: TestContext.Current.CancellationToken,
+                    StagingDirectory: directory),
+                static _ => Task.FromResult<IReadOnlyList<string>>([]),
+                TestContext.Current.CancellationToken).ConfigureAwait(true);
+
+            Assert.Equal(DownloadTransferOutcome.Failed, result.Outcome);
+            Assert.Equal(DownloadTransferFailureKind.Permanent, result.FailureKind);
+            Assert.Equal("download.transfer.aria2-add-outcome-unknown", result.ErrorCode);
+            Assert.Equal(1, addUriCalls);
+            Assert.Empty(identityUpdates);
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    [Fact]
     public async Task AriaTransferDisablesBackendOwnedRetryAndResumeFallback()
     {
         var directory = CreateTemporaryDirectory();
@@ -372,7 +552,8 @@ public sealed class Aria2FinalValidationTests
         string directory,
         string target,
         Action<JObject>? observeRequest = null,
-        IReadOnlyList<string>? urls = null)
+        IReadOnlyList<string>? urls = null,
+        List<string?>? identities = null)
     {
         using var settings = new TestSettingsStore();
         var client = new AriaClient(
@@ -384,6 +565,18 @@ public sealed class Aria2FinalValidationTests
                 cancellationToken.ThrowIfCancellationRequested();
                 var request = JObject.Parse(payload);
                 observeRequest?.Invoke(request);
+                if (request["method"]?.Value<string>() == "aria2.tellStatus"
+                    && request["params"]?[1]?.Value<string>() == "stale")
+                {
+                    var error = JsonConvert.SerializeObject(new
+                    {
+                        jsonrpc = "2.0",
+                        id = request["id"],
+                        error = new { code = 1, message = "GID stale is not found" }
+                    });
+                    return Task.FromResult<string?>(AriaRpcHttpTransport.ReadErrorResponse(payload, error));
+                }
+
                 JToken result = request["method"]?.Value<string>() switch
                 {
                     "aria2.addUri" => JValue.CreateString("test-gid"),
@@ -421,7 +614,7 @@ public sealed class Aria2FinalValidationTests
         ReplaceAddressResolverForTest(backend, replacementResolver);
         var request = new DownloadTransferRequest(
             new DownloadTaskId("aria-final-validation"),
-            BackendIdentity: null,
+            BackendIdentity: identities == null ? null : "stale",
             Urls: urls ?? ["https://download.example/media"],
             Directory: directory,
             FileName: Path.GetFileName(target),
@@ -432,7 +625,11 @@ public sealed class Aria2FinalValidationTests
                 Task.Delay(Timeout.InfiniteTimeSpan, token),
             PublishProgress: static _ => { },
             PersistProgressAsync: static (_, _) => Task.CompletedTask,
-            SetBackendIdentityAsync: static (_, _) => Task.CompletedTask,
+            SetBackendIdentityAsync: (value, _) =>
+            {
+                identities?.Add(value);
+                return Task.CompletedTask;
+            },
             CancellationToken: TestContext.Current.CancellationToken,
             StagingDirectory: directory);
 

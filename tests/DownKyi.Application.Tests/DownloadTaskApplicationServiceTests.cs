@@ -51,6 +51,27 @@ public sealed class DownloadTaskApplicationServiceTests
     }
 
     [Fact]
+    public async Task LateProgressCannotOverwriteFailureOrARequeuedTransfer()
+    {
+        var store = new RecordingStore();
+        using var service = new DownloadTaskApplicationService(
+            store, DownloadHistoryService.CreateForSharedStore(store), new AdvancingClock());
+        var token = TestContext.Current.CancellationToken;
+        var task = CreateTask();
+        Assert.True((await service.AddAsync(task, token)).IsSuccess);
+        Assert.True((await service.StartAsync(task.Id, token)).IsSuccess);
+        Assert.True((await service.UpdateProgressAsync(task.Id, new DownloadProgress(21), token)).IsSuccess);
+        Assert.True((await service.FailAsync(task.Id, new DownloadFailure("network", "timeout", true), token)).IsSuccess);
+        var failed = store.Current;
+        Assert.True((await service.UpdateProgressAsync(task.Id, new DownloadProgress(90), token)).IsSuccess);
+        Assert.Same(failed, store.Current);
+        Assert.True((await service.RetryAsync(task.Id, token)).IsSuccess);
+        var queued = store.Current;
+        Assert.True((await service.UpdateProgressAsync(task.Id, new DownloadProgress(98), token)).IsSuccess);
+        Assert.Same(queued, store.Current);
+    }
+
+    [Fact]
     public async Task ShutdownRecoveryPreservesResumeStateAndOptimisticVersion()
     {
         var store = new RecordingStore();

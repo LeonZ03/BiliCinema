@@ -51,6 +51,9 @@ internal sealed class DownloadRetryPolicy
         {
             DownloadTransferFailureKind.TransientNetwork =>
                 DecideTransient(attempt, attemptsForAddress, hasNextAddress),
+            DownloadTransferFailureKind.TransientRpc => new DownloadRetryDecision(
+                DownloadRetryAction.RetrySameAddress,
+                GetBackoff(attempt)),
             DownloadTransferFailureKind.RateLimited => new DownloadRetryDecision(
                 DownloadRetryAction.RetrySameAddress,
                 ClampServerDelay(result.RetryAfter ?? GetBackoff(attempt))),

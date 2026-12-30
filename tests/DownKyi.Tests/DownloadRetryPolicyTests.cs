@@ -290,6 +290,36 @@ public sealed class DownloadRetryPolicyTests
     }
 
     [Fact]
+    public async Task CoordinatorKeepsRpcRetriesOnSameAddressAndPreservesBackendIdentity()
+    {
+        using var backend = new InspectingBackend((attempt, request) =>
+        {
+            Assert.Equal("persisted-gid", request.BackendIdentity);
+            Assert.Equal("https://primary.invalid/media", request.Urls.Single());
+            return attempt < 3
+                ? DownloadTransferResult.Failed(
+                    DownloadTransferFailureKind.TransientRpc,
+                    "download.transfer.aria2-rpc")
+                : DownloadTransferResult.Succeeded();
+        });
+
+        var result = await CreateCoordinator(backend, maximumAttempts: 3).TransferAsync(
+            CreateRequestAt(
+                Path.GetTempPath(),
+                "rpc-retry-test.tmp",
+                "persisted-gid",
+                static (_, _) => Task.CompletedTask,
+                "https://primary.invalid/media",
+                "https://backup.invalid/media"),
+            static _ => Task.FromResult<IReadOnlyList<string>>([]),
+            TestContext.Current.CancellationToken);
+
+        Assert.Equal(DownloadTransferOutcome.Succeeded, result.Outcome);
+        Assert.Equal(3, backend.Requests.Count);
+        Assert.Empty(backend.ResetIdentities);
+    }
+
+    [Fact]
     public async Task CoordinatorFailsClosedWhenSourceChangeCleanupCannotComplete()
     {
         var directory = CreateTemporaryDirectory("cleanup-failure");
@@ -948,6 +978,28 @@ public sealed class DownloadRetryPolicyTests
     }
 
     [Fact]
+    public void AriaBackendRetriesOnlyTheKnownCodeOneServerEofMessage()
+    {
+        var transient = Aria2TransferFailureClassifier.Classify(
+            "1",
+            "Got EOF from the server.");
+        var permanent = Aria2TransferFailureClassifier.Classify(
+            "1",
+            "Unrecognized aria2 error.");
+
+        Assert.Equal(DownloadTransferFailureKind.TransientNetwork, transient.FailureKind);
+        Assert.Equal(DownloadTransferFailureKind.Permanent, permanent.FailureKind);
+        Assert.Equal(
+            DownloadRetryAction.RetrySameAddress,
+            new DownloadRetryPolicy().Decide(
+                transient,
+                attempt: 1,
+                attemptsForAddress: 1,
+                hasNextAddress: true,
+                canRefreshAddresses: true).Action);
+    }
+
+    [Fact]
     public void BackendsDoNotTreatUnqualifiedNotTrustedAsCertificateEvidence()
     {
         const string errorMessage = "HTTP response status was 503: upstream is not trusted";
@@ -1001,6 +1053,16 @@ public sealed class DownloadRetryPolicyTests
         Assert.Equal(DownloadTransferFailureKind.Permanent, result.FailureKind);
         Assert.Equal(expectedDiagnostic, result.ErrorCode);
         Assert.DoesNotContain(errorMessage, result.ErrorCode, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void MissingGidDuringPollingRecreatesTheTaskOnTheSameSource()
+    {
+        var result = Aria2TransferFailureClassifier.Classify("not-found", "GID 403 is not found");
+        Assert.Equal(DownloadTransferFailureKind.TransientRpc, result.FailureKind);
+        Assert.True(Aria2TransferBackend.ShouldClearBackendIdentity("not-found"));
+        var decision = new DownloadRetryPolicy().Decide(result, 2, 2, true, true);
+        Assert.Equal(DownloadRetryAction.RetrySameAddress, decision.Action);
     }
 
     [Fact]

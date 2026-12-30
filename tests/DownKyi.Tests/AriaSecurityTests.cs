@@ -190,6 +190,46 @@ public sealed class AriaSecurityTests
         Assert.Equal(1, handler.RequestCount);
     }
 
+    [Theory]
+    [InlineData(false, "download.transfer.address-probe-timeout")]
+    [InlineData(true, "download.transfer.address-probe-network")]
+    public async Task AddressResolverClassifiesTransientProbeFailures(bool networkFailure, string expectedCode)
+    {
+        using var handler = new StubHttpMessageHandler((_, _) => networkFailure
+            ? throw new HttpRequestException("network unavailable")
+            : throw new TaskCanceledException("connect timeout"));
+        using var resolver = AriaDownloadAddressResolver.CreateForTest(handler);
+
+        var result = await resolver.ResolveAsync(
+            "https://download.example/media",
+            "DownKyi-Test-Agent",
+            credentials: null,
+            TestContext.Current.CancellationToken);
+
+        Assert.Equal(expectedCode, result.ErrorCode);
+        Assert.Equal(DownloadTransferFailureKind.TransientNetwork, result.FailureKind);
+        Assert.Null(result.Address);
+        Assert.Equal(1, handler.RequestCount);
+    }
+
+    [Fact]
+    public async Task AddressResolverPropagatesCallerCancellation()
+    {
+        using var cancellation = new CancellationTokenSource();
+        using var handler = new StubHttpMessageHandler((_, _) =>
+        {
+            cancellation.Cancel();
+            throw new OperationCanceledException(cancellation.Token);
+        });
+        using var resolver = AriaDownloadAddressResolver.CreateForTest(handler);
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => resolver.ResolveAsync(
+            "https://download.example/media",
+            "DownKyi-Test-Agent",
+            credentials: null,
+            cancellation.Token));
+    }
+
     [Fact]
     public async Task AddressResolverRejectsCredentialBearingCrossOriginRedirect()
     {

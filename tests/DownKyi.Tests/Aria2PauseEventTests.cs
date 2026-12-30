@@ -19,6 +19,33 @@ namespace DownKyi.Tests;
 public sealed class Aria2PauseEventTests
 {
     [Fact]
+    public void LocalRuntimeWithoutWebSocketFeatureKeepsRpcConfirmedPauseFallback()
+    {
+        var bundledFeatures = new[]
+        {
+            "GZip",
+            "HTTPS",
+            "Message Digest",
+            Aria2RuntimeLifecycle.SecureRedirectFeature
+        };
+
+        Assert.False(Aria2RuntimeLifecycle.HasWebSocketFeature(bundledFeatures));
+        Assert.True(Aria2RuntimeLifecycle.HasWebSocketFeature(["WebSocket"]));
+
+        using var settings = new TestSettingsStore();
+        using var lifecycle = new Aria2RuntimeLifecycle(
+            settings.Store.Current.Network,
+            CreateCapabilityClient(),
+            new DownloadDiagnosticLogger(NullLogger<DownloadDiagnosticLogger>.Instance),
+            new AriaServer(NullLoggerFactory.Instance),
+            NullLogger<Aria2RuntimeLifecycle>.Instance,
+            ownsAriaServer: true,
+            localEndpoint: new LocalAriaRpcEndpoint(6800, "test-token"));
+
+        Assert.True(lifecycle.UsesPauseNotifications);
+    }
+
+    [Fact]
     public async Task NotificationConnectWebSocketFailureUsesDisconnectedFallback()
     {
         using var settings = new TestSettingsStore();

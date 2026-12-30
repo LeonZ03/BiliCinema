@@ -160,9 +160,12 @@ internal sealed class AriaRpcHttpTransport : IDisposable
     private readonly SocketsHttpHandler _proxiedHandler = new() { AllowAutoRedirect = false, UseProxy = true };
     private readonly HttpMessageInvoker _directClient;
     private readonly HttpMessageInvoker _proxiedClient;
+    private readonly TimeSpan _requestTimeout;
 
-    public AriaRpcHttpTransport(IWebProxy? proxy = null)
+    public AriaRpcHttpTransport(IWebProxy? proxy = null, TimeSpan? requestTimeout = null)
     {
+        _requestTimeout = requestTimeout ?? TimeSpan.FromSeconds(100);
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(_requestTimeout, TimeSpan.Zero);
         _proxiedHandler.Proxy = proxy;
         _directClient = new HttpMessageInvoker(_directHandler, disposeHandler: false);
         try
@@ -185,19 +188,65 @@ internal sealed class AriaRpcHttpTransport : IDisposable
     {
         // Keep the existing RPC deadline while owning separate local/remote connection pools.
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        deadline.CancelAfter(TimeSpan.FromSeconds(100));
+        deadline.CancelAfter(_requestTimeout);
         using var request = new HttpRequestMessage(HttpMethod.Post, url)
         {
             Content = new StringContent(parameters, Encoding.UTF8, "application/json")
         };
         var client = url.IsLoopback ? _directClient : _proxiedClient;
-        using var response = await client.SendAsync(
-            request,
-            deadline.Token).ConfigureAwait(false);
-        response.EnsureSuccessStatusCode();
-        return await response.Content
-            .ReadAsStringAsync(deadline.Token)
-            .ConfigureAwait(false);
+        try
+        {
+            using var response = await client.SendAsync(
+                request,
+                deadline.Token).ConfigureAwait(false);
+            if (response.StatusCode == HttpStatusCode.BadRequest)
+            {
+                var body = await response.Content.ReadAsStringAsync(deadline.Token).ConfigureAwait(false);
+                return ReadErrorResponse(parameters, body);
+            }
+
+            response.EnsureSuccessStatusCode();
+            return await response.Content.ReadAsStringAsync(deadline.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException exception) when (
+            deadline.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+        {
+            throw new TimeoutException("aria2 RPC request exceeded its deadline.", exception);
+        }
+    }
+
+    // aria2 sends method errors (including stale GIDs) as HTTP 400. Only a correlated
+    // error envelope may enter the same typed response path as HTTP 200.
+    internal static string ReadErrorResponse(string parameters, string body)
+    {
+        try
+        {
+            var options = new System.Text.Json.JsonDocumentOptions { AllowDuplicateProperties = false };
+            using var request = System.Text.Json.JsonDocument.Parse(parameters, options);
+            using var response = System.Text.Json.JsonDocument.Parse(body, options);
+            var root = response.RootElement;
+            if (request.RootElement.TryGetProperty("id", out var id)
+                && !string.IsNullOrEmpty(id.GetString())
+                && root.TryGetProperty("id", out var echoed) && echoed.ValueEquals(id.GetString())
+                && root.TryGetProperty("jsonrpc", out var version) && version.ValueEquals("2.0")
+                && !root.TryGetProperty("result", out _)
+                && root.TryGetProperty("error", out var error)
+                && error.TryGetProperty("code", out var code) && code.TryGetInt32(out _)
+                && error.TryGetProperty("message", out var message)
+                && message.ValueKind == System.Text.Json.JsonValueKind.String)
+            {
+                return body;
+            }
+        }
+        catch (Exception exception) when (exception is System.Text.Json.JsonException or InvalidOperationException)
+        {
+            throw InvalidResponse();
+        }
+
+        throw InvalidResponse();
+
+        static HttpRequestException InvalidResponse() =>
+            new("aria2 RPC returned an invalid HTTP 400 response.", null, HttpStatusCode.BadRequest);
     }
 
     public void Dispose()

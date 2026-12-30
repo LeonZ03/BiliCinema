@@ -26,7 +26,7 @@ internal sealed partial class Aria2TransferBackend
             var removed = await _ariaClient
                 .ForceRemoveAsync(backendIdentity, timeout.Token)
                 .ConfigureAwait(true);
-            if (removed.Error != null && !IsNotFound(removed.Error))
+            if (removed.Error != null && !removed.Error.IsMissingGid(backendIdentity))
             {
                 return DownloadTransferResult.Failed(
                     DownloadTransferFailureKind.TransientNetwork,
@@ -36,7 +36,7 @@ internal sealed partial class Aria2TransferBackend
             var resultRemoved = await _ariaClient
                 .RemoveDownloadResultAsync(backendIdentity, timeout.Token)
                 .ConfigureAwait(true);
-            if (resultRemoved.Error != null && !IsNotFound(resultRemoved.Error))
+            if (resultRemoved.Error != null && !resultRemoved.Error.IsMissingGid(backendIdentity))
             {
                 return DownloadTransferResult.Failed(
                     DownloadTransferFailureKind.TransientNetwork,

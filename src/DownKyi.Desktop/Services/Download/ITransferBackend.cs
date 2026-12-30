@@ -48,6 +48,7 @@ internal enum DownloadTransferFailureKind
 {
     None,
     TransientNetwork,
+    TransientRpc,
     RateLimited,
     ExpiredAddress,
     ResumeRejected,

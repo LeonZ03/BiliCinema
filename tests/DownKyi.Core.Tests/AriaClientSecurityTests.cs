@@ -200,6 +200,67 @@ public sealed class AriaClientSecurityTests
     }
 
     [Fact]
+    public async Task RpcTransportPreservesHttp400BodyForJsonRpcValidation()
+    {
+        const string body = "{\"id\":\"request-id\",\"jsonrpc\":\"2.0\",\"error\":{\"code\":1,\"message\":\"GID stale is not found\"}}";
+        var rpc = new LoopbackHttpServer(_ =>
+            new LoopbackResponse(HttpStatusCode.BadRequest, body));
+        await using var rpcLifetime = rpc.ConfigureAwait(false);
+        using var transport = new AriaRpcHttpTransport();
+
+        var response = await transport.RequestAsync(
+            rpc.Url, "{\"id\":\"request-id\"}", TestContext.Current.CancellationToken);
+
+        Assert.Equal(body, response);
+    }
+
+    [Fact]
+    public async Task RpcTransportKeepsHttpServerErrorsAsTransportFailures()
+    {
+        var rpc = new LoopbackHttpServer(_ =>
+            new LoopbackResponse(HttpStatusCode.InternalServerError, "private error payload"));
+        await using var rpcLifetime = rpc.ConfigureAwait(false);
+        using var transport = new AriaRpcHttpTransport();
+
+        var exception = await Assert.ThrowsAsync<HttpRequestException>(() =>
+            transport.RequestAsync(rpc.Url, "{}", TestContext.Current.CancellationToken));
+
+        Assert.Equal(HttpStatusCode.InternalServerError, exception.StatusCode);
+        Assert.DoesNotContain("private error payload", exception.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task RpcTransportConvertsItsDeadlineToTimeoutException()
+    {
+        var rpc = new LoopbackHttpServer(_ =>
+            new LoopbackResponse(HttpStatusCode.OK, "{}", TimeSpan.FromMilliseconds(250)));
+        await using var rpcLifetime = rpc.ConfigureAwait(false);
+        using var transport = new AriaRpcHttpTransport(requestTimeout: TimeSpan.FromMilliseconds(50));
+
+        var request = transport.RequestAsync(rpc.Url, "{}", TestContext.Current.CancellationToken);
+        await rpc.WaitForFirstRequestAsync(TestContext.Current.CancellationToken);
+
+        await Assert.ThrowsAsync<TimeoutException>(() => request);
+    }
+
+    [Fact]
+    public async Task RpcTransportPreservesCallerCancellationInsteadOfTimeout()
+    {
+        var rpc = new LoopbackHttpServer(_ =>
+            new LoopbackResponse(HttpStatusCode.OK, "{}", TimeSpan.FromMilliseconds(250)));
+        await using var rpcLifetime = rpc.ConfigureAwait(false);
+        using var transport = new AriaRpcHttpTransport(requestTimeout: TimeSpan.FromSeconds(2));
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(
+            TestContext.Current.CancellationToken);
+
+        var request = transport.RequestAsync(rpc.Url, "{}", cancellation.Token);
+        await rpc.WaitForFirstRequestAsync(TestContext.Current.CancellationToken);
+        await cancellation.CancelAsync();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => request);
+    }
+
+    [Fact]
     public void DownloadProxyUsesHttpsScopeWithoutEmbeddingCredentials()
     {
         var option = new AriaSendOption
